@@ -368,7 +368,7 @@ test/production:
 
 test/testing-farm/ranch-public:
   stage: test
-  image: quay.io/testing-farm/cli:latest
+  image: quay.io/testing-farm/cli:3133793294
   script:
     # test the worker and citool-config images of the release this branch deploys, never `latest`,
     # `citool_config_release` defaults to the `{{ release }}` template
@@ -377,14 +377,20 @@ test/testing-farm/ranch-public:
       GROUP_VARS=ansible/inventory/group_vars/testing_farm_public_workers.yaml
       RELEASE=$(yq '.release' $GROUP_VARS)
       CONFIG_RELEASE=$(yq '(.citool_config_release | select(. != "*{{*")) // .release' $GROUP_VARS)
-      echo "Testing worker-public:$RELEASE with ranch-public:$CONFIG_RELEASE"
+      PROFILES_RELEASE=$(yq '(.profiles_release | select(. != "*{{*")) // .release' $GROUP_VARS)
+      EXTRA_ARGS=(
+        --worker-image "quay.io/testing-farm/worker-public:$RELEASE"
+        --worker-config-image "quay.io/testing-farm/ranch-public:$CONFIG_RELEASE"
+        --profiles-image "quay.io/testing-farm/profiles:$PROFILES_RELEASE"
+      )
+      echo "Testing worker-public:$RELEASE ranch-public:$CONFIG_RELEASE profiles:$PROFILES_RELEASE"
     - >
       TESTING_FARM_API_TOKEN=$TESTING_FARM_API_TOKEN_PUBLIC testing-farm request \
         --git-ref $CI_MERGE_REQUEST_REF_PATH \
         --git-url $CI_MERGE_REQUEST_PROJECT_URL \
         --plan /tests/testing-farm/pytest-gluetool-public \
         --secret TESTING_FARM_API_TOKEN=$TESTING_FARM_API_TOKEN_PUBLIC_STAGING_ADMIN \
-        --environment "EXTRA_TESTING_FARM_ARGS='--worker-image quay.io/testing-farm/worker-public:$RELEASE --worker-config-image quay.io/testing-farm/ranch-public:$CONFIG_RELEASE'" \
+        --environment "EXTRA_TESTING_FARM_ARGS='${EXTRA_ARGS[*]}'" \
         --skip-summary
   rules:
     - !reference [.rules, not_default_branch]
@@ -395,7 +401,7 @@ test/testing-farm/ranch-public:
 
 test/testing-farm/ranch-redhat:
   stage: test
-  image: quay.io/testing-farm/cli:latest
+  image: quay.io/testing-farm/cli:3133793294
   script:
     # test the worker and citool-config images of the release this branch deploys, never `latest`,
     # `citool_config_release` defaults to the `{{ release }}` template
@@ -404,14 +410,20 @@ test/testing-farm/ranch-redhat:
       GROUP_VARS=ansible/inventory/group_vars/testing_farm_redhat_workers.yaml
       RELEASE=$(yq '.release' $GROUP_VARS)
       CONFIG_RELEASE=$(yq '(.citool_config_release | select(. != "*{{*")) // .release' $GROUP_VARS)
-      echo "Testing worker-redhat:$RELEASE with ranch-redhat:$CONFIG_RELEASE"
+      PROFILES_RELEASE=$(yq '(.profiles_release | select(. != "*{{*")) // .release' $GROUP_VARS)
+      EXTRA_ARGS=(
+        --worker-image "quay.io/testing-farm/worker-redhat:$RELEASE"
+        --worker-config-image "quay.io/testing-farm/ranch-redhat:$CONFIG_RELEASE"
+        --profiles-image "quay.io/testing-farm/profiles:$PROFILES_RELEASE"
+      )
+      echo "Testing worker-redhat:$RELEASE ranch-redhat:$CONFIG_RELEASE profiles:$PROFILES_RELEASE"
     - >
       TESTING_FARM_API_TOKEN=$TESTING_FARM_API_TOKEN_REDHAT_ADMIN testing-farm request \
         --git-ref $CI_MERGE_REQUEST_REF_PATH \
         --git-url $CI_MERGE_REQUEST_PROJECT_URL \
         --plan /tests/testing-farm/pytest-gluetool-redhat \
         --secret TESTING_FARM_API_TOKEN=$TESTING_FARM_API_TOKEN_REDHAT_ADMIN \
-        --environment "EXTRA_TESTING_FARM_ARGS='--worker-image quay.io/testing-farm/worker-redhat:$RELEASE --worker-config-image quay.io/testing-farm/ranch-redhat:$CONFIG_RELEASE'" \
+        --environment "EXTRA_TESTING_FARM_ARGS='${EXTRA_ARGS[*]}'" \
         --skip-summary
   rules:
     - !reference [.rules, not_default_branch]

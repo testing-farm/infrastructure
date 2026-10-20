@@ -4,7 +4,14 @@ job "tf-tmt-container" {
 
   parameterized {
     meta_required = ["REQUEST_ID"]
-    meta_optional = ["CITOOL_IMAGE", "CITOOL_CONFIG_IMAGE", "REQUEST_TIMEOUT"]
+    meta_optional = ["CITOOL_IMAGE", "CITOOL_CONFIG_IMAGE", "PROFILES_IMAGE", "REQUEST_TIMEOUT"]
+  }
+
+  meta {
+    CITOOL_IMAGE        = "{{ citool_container_image }}"
+    CITOOL_CONFIG_IMAGE = "{{ citool_config_container_image }}"
+    PROFILES_IMAGE      = "{{ profiles_container_image }}"
+    REQUEST_TIMEOUT     = ""
   }
 
   group "tmt" {
@@ -22,11 +29,6 @@ job "tf-tmt-container" {
     # Set to 50GB now
     ephemeral_disk {
       size = "50000"
-    }
-
-    meta {
-      CITOOL_IMAGE        = "{{ citool_container_image }}"
-      CITOOL_CONFIG_IMAGE = "{{ citool_config_container_image }}"
     }
 
     # The worker container sees the allocation directory as /var/ARTIFACTS/<request-id>.
@@ -89,6 +91,8 @@ job "tf-tmt-container" {
         DEPLOYMENT = "staging"
 
         CITOOL_CONFIG_IMAGE = "${NOMAD_META_CITOOL_CONFIG_IMAGE}"
+
+        PROFILES_IMAGE = "${NOMAD_META_PROFILES_IMAGE}"
 
         REQUEST_TIMEOUT = "${NOMAD_META_REQUEST_TIMEOUT}"
       }

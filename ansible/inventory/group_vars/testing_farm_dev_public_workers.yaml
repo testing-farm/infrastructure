@@ -1,11 +1,20 @@
 ---
-release: latest
+release: "30287581"
 
 # container image with citool and modules
 citool_container_image: "quay.io/testing-farm/worker-public:{{ release }}"
 
+# release of the citool-config image
+citool_config_release: bf8a51f2
+
 # container image with citool-config
-citool_config_container_image: "quay.io/testing-farm/ranch-public:{{ release }}"
+citool_config_container_image: "quay.io/testing-farm/ranch-public:{{ citool_config_release }}"
+
+# release of the profiles image, follows the worker release for now
+profiles_release: latest
+
+# container image with profiles
+profiles_container_image: "quay.io/testing-farm/profiles:{{ profiles_release }}"
 
 # path to citool-config and jobs to deployment
 worker_deployment_data: "{{ root_dir }}/terragrunt/environments/dev/worker-public"
