@@ -10,6 +10,12 @@ citool_config_release: "{{ release }}"
 # container image with citool-config
 citool_config_container_image: "quay.io/testing-farm/ranch-redhat:{{ citool_config_release }}"
 
+# release of the profiles image, follows the worker release for now
+profiles_release: "{{ release }}"
+
+# container image with profiles
+profiles_container_image: "quay.io/testing-farm/profiles:{{ profiles_release }}"
+
 root_dir: "{{ ansible_config_file | dirname }}"
 
 # path to citool-config and jobs to deployment
