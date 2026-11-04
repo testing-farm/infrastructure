@@ -409,6 +409,9 @@ production/plan/artemis: .FORCE  ## Plan deployment | production | artemis
 production/plan/artifacts-redhat: .FORCE  ## Plan deployment | production | artifacts-redhat
 	$(call run_terragrunt,production/artifacts-redhat,plan)
 
+production/plan/redhat-server: .FORCE  ## Plan deployment | production | redhat-server
+	$(call run_terragrunt,production/redhat-server,plan)
+
 production/apply: .FORCE  ## Deploy | production | all
 	$(call run_terragrunt,production,apply)
 
@@ -420,6 +423,9 @@ production/apply/artemis: .FORCE  ## Deploy | production | artemis
 
 production/apply/artifacts-redhat: .FORCE  ## Deploy | production | artifacts-redhat
 	$(call run_terragrunt,production/artifacts-redhat,apply)
+
+production/apply/redhat-server: .FORCE  ## Deploy | production | redhat-server
+	$(call run_terragrunt,production/redhat-server,apply)
 
 update/api/settings: .FORCE  ## Deploy API settings to production (graceful reload)
 	$(call check_deployment_branch)
@@ -442,6 +448,11 @@ production/public/proxy/nomad:  ## Setup ssh proxy for Public ranch nomad
 
 production/public/request/shell: production/public/proxy/nomad  ## Connect to shell of a running Public ranch request
 	@setup/request_shell.sh $(SCALE_TARGET)
+
+production/redhat/tmt-web: .FORCE  ## Deploy tmt-web to the Red Hat ranch server, also refreshes its TLS certificate
+	$(call check_deployment_branch)
+	@echo -e "🚀 \033[0;32mdeploying tmt-web to the Red Hat ranch server\033[0m"
+	ansible-playbook -v ansible/playbooks/redhat-tmt-web.yaml
 
 production/redhat/request/shell:  ## Connect to shell of a running Red Hat ranch request
 	@NOMAD_SSH="ssh fedora@testing-farm-server-01.osci.redhat.com" \

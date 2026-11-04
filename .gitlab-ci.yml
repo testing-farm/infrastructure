@@ -589,6 +589,15 @@ renew/certs/artifacts:
     # opens an MR with the re-encrypted vault files (TFT-4795, TFT-4797).
     - setup/renew_certs.sh artifacts.redhat.testing.farm
 
+renew/certs/redhat-server:
+  extends: .renew/certs
+  script:
+    - !reference [.direnv, script]
+    # Renews the redhat.testing.farm wildcard cert of the Red Hat ranch server
+    # and opens an MR with the re-encrypted vault files. Merge then run
+    # `make production/redhat/tmt-web` from the Red Hat network to deploy it.
+    - setup/renew_certs.sh '*.redhat.testing.farm'
+
 # Publish goss binaries and dgoss to s3 bucket
 # Change GOSS_VERSION below or in the gitlab webUI.
 publish/goss:

@@ -90,6 +90,10 @@ renew_cert() {
         "$CERTBOT_DIR/live/$domain/cert.pem"
 
     ansible-vault encrypt \
+        --output "$cert_dir/fullchain.pem.vault" \
+        "$CERTBOT_DIR/live/$domain/fullchain.pem"
+
+    ansible-vault encrypt \
         --output "$cert_dir/privkey.pem.vault" \
         "$CERTBOT_DIR/live/$domain/privkey.pem"
 
