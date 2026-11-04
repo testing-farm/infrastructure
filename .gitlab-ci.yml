@@ -598,6 +598,15 @@ renew/certs/redhat-server:
     # `make production/redhat/tmt-web` from the Red Hat network to deploy it.
     - setup/renew_certs.sh '*.redhat.testing.farm'
 
+renew/certs/public-server:
+  extends: .renew/certs
+  script:
+    - !reference [.direnv, script]
+    # Renews the public.testing.farm wildcard and tmt.testing-farm.io certs of the
+    # Public ranch server and opens an MR with the re-encrypted vault files. Merge
+    # then run `make production/public/tmt-web` to deploy them.
+    - setup/renew_certs.sh '*.public.testing.farm' tmt.testing-farm.io
+
 # Publish goss binaries and dgoss to s3 bucket
 # Change GOSS_VERSION below or in the gitlab webUI.
 publish/goss:
