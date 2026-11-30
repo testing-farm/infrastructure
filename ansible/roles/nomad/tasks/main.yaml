@@ -259,6 +259,28 @@
         - nomad_user != "root"
         - tf_worker_policy is changed or 'tf_worker' not in selinux_modules.stdout_lines
 
+    - name: Copy SELinux policy for the nomad user ssh-agent
+      copy:
+        src: nomad_ssh_agent.cil
+        dest: "{{ nomad_selinux_policy_dir }}/nomad_ssh_agent.cil"
+        owner: root
+        group: root
+        mode: 0644
+      register: nomad_ssh_agent_policy
+      when:
+        - _nomad_node_client | bool
+        - nomad_user != "root"
+
+    # Confines nomad-ssh-agent.service to its own SELinux domain with its own
+    # socket type. Must be loaded after the tf_worker module above: it grants
+    # tf_worker.process access to the agent socket.
+    - name: Load SELinux policy for the nomad user ssh-agent
+      command: "semodule -i {{ nomad_selinux_policy_dir }}/nomad_ssh_agent.cil"
+      when:
+        - _nomad_node_client | bool
+        - nomad_user != "root"
+        - nomad_ssh_agent_policy is changed or 'nomad_ssh_agent' not in selinux_modules.stdout_lines
+
     - name: Create .ssh directory for nomad user
       file:
         path: "{{ nomad_home_dir }}/.ssh"
@@ -299,76 +321,97 @@
         - nomad_user != "root"
         - artemis_ssh_private_key is defined
 
-    # TODO: the ssh-agent for the worker containers is disabled until it is fixed:
+    # The ssh-agent holds the Artemis guest key for the worker containers: they
+    # talk to it over the socket (see the tf-* nomad jobs) and never see the key
+    # file itself, so a compromised worker container cannot leak the key. The
+    # agent is confined to its own SELinux domain, see nomad_ssh_agent.cil.
     #
-    # * The agent loaded `ssh_private_key`, the worker login key. Any user Ansible playbook
-    #   with `delegate_to: localhost` runs in the worker container and can use the agent.
-    #   Load only the Artemis guest key.
-    # * The agent runs as `unconfined_t` and its socket is `default_t`. Run it in its own
-    #   SELinux domain with its own socket type, under `RuntimeDirectory=`, and allow
-    #   `tf_worker` to connect only to that domain.
-    # * The jobs bind-mounted the socket file, so a restarted agent leaves running jobs with
-    #   a stale socket. Mount the socket directory instead.
-    # * gluetool-modules must pass the agent socket to tmt (`TMT_SSH_IDENTITY_AGENT`) and
-    #   stop passing `--key None` when no key file is configured.
-    #
-    # - name: Create ssh-agent systemd user service directory
-    #   file:
-    #     path: "{{ nomad_home_dir }}/.config/systemd/user"
-    #     state: directory
-    #     owner: "{{ nomad_user }}"
-    #     group: "{{ nomad_group }}"
-    #     mode: 0755
-    #   when:
-    #     - _nomad_node_client | bool
-    #     - nomad_user != "root"
-    #
-    # - name: Deploy ssh-agent systemd user service
-    #   copy:
-    #     dest: "{{ nomad_home_dir }}/.config/systemd/user/nomad-ssh-agent.service"
-    #     owner: "{{ nomad_user }}"
-    #     group: "{{ nomad_group }}"
-    #     mode: 0644
-    #     content: |
-    #       [Unit]
-    #       Description=SSH Agent for {{ nomad_user }} user
-    #
-    #       [Service]
-    #       Type=simple
-    #       Environment=SSH_AUTH_SOCK={{ nomad_home_dir }}/.ssh/agent.sock
-    #       ExecStartPre=/bin/rm -f {{ nomad_home_dir }}/.ssh/agent.sock
-    #       ExecStart=/usr/bin/ssh-agent -D -a {{ nomad_home_dir }}/.ssh/agent.sock
-    #       ExecStartPost=/bin/sleep 1
-    #       ExecStartPost=/usr/bin/ssh-add {{ nomad_home_dir }}/.ssh/id_rsa
-    #       ExecStopPost=/bin/rm -f {{ nomad_home_dir }}/.ssh/agent.sock
-    #       Restart=on-failure
-    #
-    #       [Install]
-    #       WantedBy=default.target
-    #   when:
-    #     - _nomad_node_client | bool
-    #     - nomad_user != "root"
-    #
-    # - name: Enable and start ssh-agent for nomad user
-    #   become_user: "{{ nomad_user }}"
-    #   environment:
-    #     XDG_RUNTIME_DIR: "/run/user/{{ nomad_uid.stdout }}"
-    #     DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ nomad_uid.stdout }}/bus"
-    #   systemd:
-    #     name: nomad-ssh-agent.service
-    #     scope: user
-    #     enabled: true
-    #     state: started
-    #     daemon_reload: true
-    #   when:
-    #     - _nomad_node_client | bool
-    #     - nomad_user != "root"
+    # TODO: gluetool-modules must pass the agent socket to tmt
+    # (`TMT_SSH_IDENTITY_AGENT`) and stop passing `--key None` when no key file
+    # is configured - SSH_AUTH_SOCK alone is not enough for tmt.
+    - name: Create ssh-agent systemd user service directory
+      file:
+        path: "{{ nomad_home_dir }}/.config/systemd/user"
+        state: directory
+        owner: "{{ nomad_user }}"
+        group: "{{ nomad_group }}"
+        mode: 0755
+      when:
+        - _nomad_node_client | bool
+        - nomad_user != "root"
+        - artemis_ssh_private_key is defined
+
+    # The socket lives in a systemd RuntimeDirectory (%t = /run/user/<uid>).
+    # The directory is preserved across automatic agent restarts, so the socket
+    # directory bind mounts of the running jobs stay valid, and ExecStartPre
+    # drops any socket a SIGKILLed agent left behind. Only the Artemis guest
+    # key is loaded: the worker login key must not be reachable from the worker
+    # containers, where any user Ansible playbook with `delegate_to: localhost`
+    # runs.
+    - name: Deploy ssh-agent systemd user service
+      copy:
+        dest: "{{ nomad_home_dir }}/.config/systemd/user/nomad-ssh-agent.service"
+        owner: "{{ nomad_user }}"
+        group: "{{ nomad_group }}"
+        mode: 0644
+        content: |
+          [Unit]
+          Description=SSH Agent for {{ nomad_user }} user
+
+          [Service]
+          Type=simple
+          RuntimeDirectory=ssh-agent
+          RuntimeDirectoryPreserve=restart
+          Environment=SSH_AUTH_SOCK=%t/ssh-agent/agent.sock
+          # The directory survives automatic restarts so the bind mounts of
+          # running jobs stay valid - remove a socket left behind by a
+          # SIGKILLed agent before the new one binds.
+          ExecStartPre=/bin/rm -f %t/ssh-agent/agent.sock
+          ExecStart=/usr/bin/ssh-agent -D -a %t/ssh-agent/agent.sock
+          ExecStartPost=/bin/sleep 1
+          ExecStartPost=/usr/bin/ssh-add {{ nomad_home_dir }}/.ssh/id_artemis
+          Restart=on-failure
+
+          [Install]
+          WantedBy=default.target
+      notify:
+        - Restart nomad ssh-agent
+      when:
+        - _nomad_node_client | bool
+        - nomad_user != "root"
+        - artemis_ssh_private_key is defined
+
+    - name: Enable and start ssh-agent for nomad user
+      become_user: "{{ nomad_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ nomad_uid.stdout }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ nomad_uid.stdout }}/bus"
+      systemd:
+        name: nomad-ssh-agent.service
+        scope: user
+        enabled: true
+        state: started
+        daemon_reload: true
+      when:
+        - _nomad_node_client | bool
+        - nomad_user != "root"
+        - artemis_ssh_private_key is defined
 
     - name: Set podman socket path
       set_fact:
         nomad_podman_socket_path: "/run/user/{{ nomad_uid.stdout }}/podman/podman.sock"
       # Also needed by the update_jobs run, which renders job templates that
       # reference nomad_podman_socket_path.
+      tags: update_jobs
+      when:
+        - _nomad_node_client | bool
+        - nomad_user != "root"
+
+    - name: Set ssh-agent socket directory
+      set_fact:
+        nomad_ssh_agent_socket_dir: "/run/user/{{ nomad_uid.stdout }}/ssh-agent"
+      # Also needed by the update_jobs run, which renders job templates that
+      # reference nomad_ssh_agent_socket_dir.
       tags: update_jobs
       when:
         - _nomad_node_client | bool

@@ -5,3 +5,17 @@
     name: nomad
     state: restarted
   when: skip_nomad_start is not defined
+
+- name: Restart nomad ssh-agent
+  become: true
+  become_user: "{{ nomad_user }}"
+  environment:
+    XDG_RUNTIME_DIR: "/run/user/{{ nomad_uid.stdout }}"
+    DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ nomad_uid.stdout }}/bus"
+  systemd:
+    name: nomad-ssh-agent.service
+    scope: user
+    state: restarted
+  when:
+    - skip_nomad_start is not defined
+    - nomad_user != "root"

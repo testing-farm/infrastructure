@@ -79,8 +79,9 @@ job "tf-tmt-container" {
           # Each request writes only to its own allocation directory, see the "artifacts-link" task
           "{{ nomad_data_dir }}/alloc/${NOMAD_ALLOC_ID}/alloc:/var/ARTIFACTS/${NOMAD_META_REQUEST_ID}:z",
           "{{ nomad_podman_socket_path }}:/run/podman/podman.sock",
-          # TODO: ssh-agent disabled, see the nomad role tasks
-          # "{{ nomad_home_dir }}/.ssh/agent.sock:/run/ssh-agent.sock",
+          # The whole socket directory is mounted, not the socket file, so an
+          # agent restart cannot leave the job on a stale socket bind mount.
+          "{{ nomad_ssh_agent_socket_dir }}:/run/ssh-agent",
           # Default ssh identity of the container root user, the archive module uploads with it
           "{{ nomad_home_dir }}/.ssh/id_artifacts:/root/.ssh/id_ed25519:ro,z",
 {% if nomad_user != "root" %}
@@ -94,8 +95,8 @@ job "tf-tmt-container" {
       env {
         CONTAINER_HOST = "unix:///run/podman/podman.sock"
         ARTIFACTS_DIR  = "/var/ARTIFACTS"
-        # TODO: ssh-agent disabled, see the nomad role tasks
-        # SSH_AUTH_SOCK  = "/run/ssh-agent.sock"
+        # The nomad user ssh-agent holds the Artemis guest key, see the nomad role
+        SSH_AUTH_SOCK  = "/run/ssh-agent/agent.sock"
         API_URL        = "http://{{ api_hostname }}/v0.1"
         ARTIFACTS_URL  = "http://{{ artifacts_hostname }}"
 
