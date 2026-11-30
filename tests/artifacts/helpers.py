@@ -495,31 +495,34 @@ def wait_probe_https(
     return last
 
 
-def check_autoindex(
+def check_listing_refused(
     config: ArtifactsConfig,
     path: str = "/",
 ) -> dict[str, Any]:
-    """Verify autoindex directory listing is enabled on nginx.
+    """Verify nginx refuses to list a directory.
+
+    Listing a directory on the S3 Files mount imports the metadata of every entry in it,
+    so a directory without an index.html must answer 403 instead of an autoindex page.
 
     :param config: ArtifactsConfig instance.
-    :param path: Path to inspect.
-    :returns: Dictionary with status_code, autoindex_enabled, and headers.
+    :param path: Path of a directory without an index.html.
+    :returns: Dictionary with status_code, listing_refused, and headers.
     """
     url = f"https://{config.host}:{config.https_port}{path}"
     verify: Any = config.ca_cert_path if config.ca_cert_path else True
 
     try:
         response = requests.get(url, timeout=config.request_timeout, verify=verify)
-        has_autoindex = response.status_code == 200 and "<title>Index of" in response.text
+        refused = response.status_code == 403 and "<title>Index of" not in response.text
         return {
             "status_code": response.status_code,
-            "autoindex_enabled": has_autoindex,
+            "listing_refused": refused,
             "headers": dict(response.headers),
         }
     except requests.RequestException as exc:
         return {
             "status_code": -1,
-            "autoindex_enabled": False,
+            "listing_refused": False,
             "error": str(exc),
         }
 

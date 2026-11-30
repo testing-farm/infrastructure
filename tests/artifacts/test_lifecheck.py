@@ -11,10 +11,10 @@ import pytest
 from tests.artifacts.helpers import (
     ArtifactsConfig,
     ProbePayload,
-    check_autoindex,
     check_cors_headers,
     check_http_redirect,
     check_https_tls,
+    check_listing_refused,
     check_mount_status,
     cleanup_probe_on_exit,
     create_probe,
@@ -82,19 +82,11 @@ def test_https_tls(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> Non
 
 @pytest.mark.artifacts
 @pytest.mark.live
-def test_autoindex_enabled(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
-    """Verify nginx autoindex directory listing is enabled."""
-    res = check_autoindex(config=artifacts_config, path="/")
-    assert res["status_code"] == 200, f"Autoindex request returned status {res['status_code']}"
-    assert res["autoindex_enabled"], "Autoindex HTML markers not detected in response body"
-
-
-@pytest.mark.artifacts
-@pytest.mark.live
-def test_cors_headers(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
-    """Verify CORS headers are returned for cross-origin web requests."""
-    res = check_cors_headers(config=artifacts_config, path="/")
-    assert res["cors_ok"], f"CORS headers missing or incorrect: {res.get('allow_origin')}"
+@pytest.mark.parametrize("path", ["/", "/?list=true"])
+def test_directory_listing_refused(artifacts_config: ArtifactsConfig, artifact_dir: Path, path: str) -> None:
+    """Verify nginx refuses directory listings, including the old `?list=true` switch."""
+    res = check_listing_refused(config=artifacts_config, path=path)
+    assert res["listing_refused"], f"Listing {path} returned status {res['status_code']}, expected 403"
 
 
 @pytest.mark.artifacts
@@ -126,6 +118,10 @@ def test_probe_upload_and_readback(
         status, body, matches = wait_probe_https(artifacts_config, probe, artifact_dir)
         assert status == 200, f"HTTPS fetch returned status {status}: {body}"
         assert matches, f"Retrieved probe body did not match uploaded payload. Got:\n{body}"
+
+        # Directories answer 403 without the header, so the viewer's cross-origin GET targets a file.
+        res = check_cors_headers(config=artifacts_config, path=f"/{probe.key}")
+        assert res["cors_ok"], f"CORS headers missing or incorrect: {res.get('allow_origin')}"
 
 
 @pytest.mark.artifacts

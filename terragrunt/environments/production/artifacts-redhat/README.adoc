@@ -191,10 +191,9 @@ The live lifecheck tests:
 * DNS resolution of `artifacts.redhat.testing.farm` to private IP.
 * HTTP port 80 -> HTTPS port 443 redirection.
 * TLS certificate chain validity and hostname verification using the standard TLS context. Negotiated TLS version and cipher are returned as diagnostics, not checked against a separate cipher policy.
-* Nginx autoindex directory listing.
-* Successful cross-origin GET with the expected CORS header, matching the results viewer's request path.
+* Nginx refuses directory listings with 403, for `/` and the old `/?list=true` switch. Listing a directory on the mount makes S3 Files import the metadata of every entry in it.
 * An NFSv4 mount with the `ro` option at the remotely resolved `/var/mnt/artifacts`, the installed S3 Files helper, a loaded, active and enabled `artifacts.service`, and `/etc/sysconfig/artifacts` naming the expected filesystem ID and mount-target IP. A runtime SOURCE of `127.0.0.1` is legitimate for the TLS proxy, so the check validates the configured backend instead of the source.
-* A probe uploaded to S3 that nginx serves with its exact bytes. Only `404 Not Found` is retried, until `ARTIFACTS_S3_SYNC_TIMEOUT`; authorization failures and wrong content fail immediately.
+* A probe uploaded to S3 that nginx serves with its exact bytes. Only `404 Not Found` is retried, until `ARTIFACTS_S3_SYNC_TIMEOUT`; authorization failures and wrong content fail immediately. A cross-origin GET of the probe then returns the expected CORS header, matching the results viewer's request path.
 * (Opt-in) Reboot verification, waiting for a changed boot ID and the read-only NFS mount before checking that the pre-reboot probe is still served and a new upload appears. Unexpected local errors fail immediately rather than being retried as server downtime.
 
 Probe cleanup deletes the run's probe objects from the bucket, including after a failed upload; a failed delete fails the lifecheck. The bucket is versioned, so each delete leaves a delete marker; arrange separately approved version cleanup if complete removal is required.
