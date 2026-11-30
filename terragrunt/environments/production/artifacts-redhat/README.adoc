@@ -89,7 +89,7 @@ WARNING: Keep the EC2 instance private. The pre-created primary interface never 
 Before provisioning the EC2 unit:
 
 * TFT-4795 must publish an accepted RHEL 10 bootc artifact-server release named `artifacts-bootc-x86_64-<CI_COMMIT_SHORT_SHA>`. Production applies the anchored `^artifacts-bootc-x86_64-[0-9a-f]{8}$` selector before choosing the newest available image by creation date in the provider's Red Hat AWS account. MR uploads named `artifacts-bootc-x86_64-mr-<iid>-<pipeline>` are ineligible even while they exist; cleanup is not the selection guard. A missing eligible release fails planning rather than falling back to an MR image or reaching apply with an empty AMI. `ARTIFACTS_SERVER_AMI` is no longer used. The module sets `ignore_ami_changes`, so a newer release does not replace a running instance; update it in place as described in <<updating>>. The newest release is used only when Terraform creates the instance. The release naming convention alone is not proof of runtime acceptance.
-* Administrator SSH uses the dedicated `tft-redhat-artifacts-admin` EC2 key pair in Red Hat account `727920394381`, region `us-east-1`, configured in `ec2/terragrunt.hcl`. The runner's `ARTIFACTS_ADMIN_KEY` is the matching local private-key file, not the EC2 key-pair name. Keep that private key off workers; the workers' key pair is not used for administrator access.
+* Administrator SSH uses the dedicated `tft-redhat-artifacts-admin` EC2 key pair in Red Hat account `727920394381`, region `us-east-1`, configured in `ec2/terragrunt.hcl`. The key pair holds the public half of the ed25519 key in `ansible/secrets/ssh/id_ed25519_redhat_artifacts_admin.pub`; the private key is ansible-vault encrypted at `ansible/secrets/ssh/id_ed25519_redhat_artifacts_admin`. The runner's `ARTIFACTS_ADMIN_KEY` is a local decrypted copy of that private key, not the EC2 key-pair name; see <<lifecheck-inputs>> for how to create it. Keep that private key off workers; the workers' key pair is not used for administrator access.
 
 [[storage-settings]]
 == Storage Settings
@@ -163,6 +163,16 @@ Supply these inputs from the deployed outputs and the approved access handoff (n
 `ARTIFACTS_KNOWN_HOSTS` and optional `ARTIFACTS_CA_CERT`
 `ARTIFACTS_FILESYSTEM_ID` and `ARTIFACTS_MOUNT_TARGET_IP`
 `ARTIFACTS_S3_BUCKET` and optional `ARTIFACTS_AWS_PROFILE`
+
+`ARTIFACTS_ADMIN_KEY` points at a decrypted copy of the vaulted administrator key. Decrypt it from the repository root to a file outside the repository, readable only by you, and delete it when you finish:
+
+[source,bash]
+----
+umask 077
+ansible-vault view ansible/secrets/ssh/id_ed25519_redhat_artifacts_admin > ~/.ssh/tft-redhat-artifacts-admin
+chmod 0600 ~/.ssh/tft-redhat-artifacts-admin
+export ARTIFACTS_ADMIN_KEY=~/.ssh/tft-redhat-artifacts-admin
+----
 
 The pytest lifecheck CLI exposes corresponding `--artifacts-*` options. `ARTIFACTS_S3_SYNC_TIMEOUT` bounds how long the lifecheck waits for an uploaded probe to appear on the mount (default 300 seconds).
 
