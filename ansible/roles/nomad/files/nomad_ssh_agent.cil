@@ -1,0 +1,55 @@
+; SELinux policy for the nomad user ssh-agent (nomad-ssh-agent.service).
+;
+; The agent is a systemd user service of the `nomad` user (started through
+; linger) that holds the Artemis guest key for the worker containers: they
+; talk to it over its socket and never see the key file itself. The service
+; is deployed by the nomad role, its socket lives in a systemd
+; RuntimeDirectory, /run/user/<uid>/ssh-agent (labeled user_tmp_t).
+;
+; Without this module the agent would run as unconfined_t (the nomad user maps
+; to the unconfined SELinux user and the base policy has no ssh-agent
+; transition from unconfined_t, only from user_t/staff_t/sysadm_t) and its
+; socket would be a plain user_tmp_t one. Here the agent gets its own domain
+; and socket type, and only the clients listed below may use the socket:
+;
+;   * ssh-add (unconfined_t), the ExecStartPost of the service, which hands
+;     the key to the agent over the socket
+;   * the worker containers, tf_worker.process, see tf_worker.cil and the
+;     tf-* nomad jobs which bind-mount the socket directory
+;
+; NOTE: must be loaded after the tf_worker module, it references its types.
+
+(block nomad_ssh_agent
+    ; the agent process
+    (type process)
+    (typeattributeset domain (process))
+    (roletype unconfined_r process)
+
+    ; the agent socket, /run/user/<uid>/ssh-agent/agent.sock
+    (type sock_file)
+    (typeattributeset file_type (sock_file))
+
+    ; the nomad user's systemd --user (unconfined_t) executes the agent
+    ; binary and manages (starts, stops, restarts) the resulting process
+    (typetransition unconfined_t ssh_agent_exec_t process process)
+    (allow unconfined_t process (process (transition siginh rlimitinh sigchld sigkill signal signull sigstop)))
+    (allow process unconfined_t (process (sigchld)))
+    (allow process ssh_agent_exec_t (file (entrypoint execute open read getattr map ioctl lock)))
+
+    ; the socket directory is created by systemd, /run/user/<uid> is user_tmp_t
+    (typetransition process user_tmp_t sock_file sock_file)
+    (allow process user_tmp_t (dir (open search getattr add_name write)))
+    (allow process sock_file (sock_file (create getattr setattr unlink write)))
+
+    ; serving the clients over the socket
+    (allow process self (unix_stream_socket (create bind listen accept getattr getopt read write setopt shutdown)))
+
+    ; ssh-add of the service ExecStartPost, loads the Artemis guest key
+    (allow unconfined_t sock_file (sock_file (getattr write)))
+    (allow unconfined_t process (unix_stream_socket (connectto)))
+
+    ; the worker containers bind-mount the socket directory into the tf-* jobs
+    (allow tf_worker.process user_tmp_t (dir (search)))
+    (allow tf_worker.process sock_file (sock_file (getattr write)))
+    (allow tf_worker.process process (unix_stream_socket (connectto)))
+)
