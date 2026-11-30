@@ -82,13 +82,11 @@ def test_https_tls(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> Non
 
 @pytest.mark.artifacts
 @pytest.mark.live
-def test_directory_listed_only_on_request(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
-    """Verify the root is listed with `?list=true` and refused without it."""
-    res = check_listing(config=artifacts_config, path="/?list=true")
-    assert res["listing"], f"Listing /?list=true returned status {res['status_code']}, expected a directory listing"
-
-    res = check_listing(config=artifacts_config, path="/")
-    assert res["status_code"] == 403 and not res["listing"], f"/ returned status {res['status_code']}, expected 403"
+@pytest.mark.parametrize("path", ["/", "/?list=true"])
+def test_top_not_listed(artifacts_config: ArtifactsConfig, artifact_dir: Path, path: str) -> None:
+    """Verify the top is never listed; only a request root, `/<request-id>/`, is."""
+    res = check_listing(config=artifacts_config, path=path)
+    assert res["status_code"] == 403 and not res["listing"], f"{path} returned status {res['status_code']}, expected 403"
 
 
 @pytest.mark.artifacts
