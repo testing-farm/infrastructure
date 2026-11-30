@@ -1,15 +1,13 @@
 """Offline checks of live lifecheck outcomes at the transport boundary."""
 
-from io import BytesIO
 import itertools
 from pathlib import Path
-import shlex
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import boto3
-from botocore.response import StreamingBody
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 from gluetool import GlueError
 import pytest
@@ -21,37 +19,35 @@ from tests.artifacts.test_lifecheck import (
 )
 
 
+def offline_client() -> object:
+    """S3 client that never leaves the stubber."""
+    return boto3.client("s3", region_name="us-east-1", aws_access_key_id="offline", aws_secret_access_key="offline")
+
+
 @pytest.mark.parametrize("reboot", [False, True])
-def test_partial_upload_is_cleaned_up(tmp_path: Path, reboot: bool) -> None:
-    """An interrupted transfer still cleans the owned remote probe prefix."""
+def test_failed_upload_is_cleaned_up(tmp_path: Path, reboot: bool) -> None:
+    """A rejected upload still removes the owned probe key."""
     config = ArtifactsConfig(
         allow_reboot=reboot,
         s3_bucket="artifact-test-bucket",
         filesystem_id="fs-0963344dcd0f605ed",
         mount_target_ip="10.31.10.250",
     )
-    probe = create_probe(base_dir=tmp_path)
-    remote_files: set[str] = set()
-
-    def transport(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        if command[0] == "rsync":
-            remote_files.add(probe.relative_dir)
-            return subprocess.CompletedProcess(command, 23, stdout="", stderr="partial transfer")
-        if "rm -rf" in command[-1]:
-            remote_files.discard(probe.relative_dir)
-            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
-        raise AssertionError(f"Unexpected transport operation: {command[0]}")
+    probe = create_probe()
+    client = offline_client()
 
     lifecheck = run_reboot_lifecheck if reboot else run_upload_lifecheck
-    with patch("subprocess.run", side_effect=transport):
-        with pytest.raises(AssertionError, match="upload failed"):
-            lifecheck(config, (probe, tmp_path), tmp_path)
+    with Stubber(client) as stubber, patch("boto3.Session") as session:
+        session.return_value.client.return_value = client
+        stubber.add_client_error("put_object", service_error_code="AccessDenied", http_status_code=403)
+        stubber.add_response("delete_object", {}, {"Bucket": "artifact-test-bucket", "Key": probe.key})
+        with pytest.raises(ClientError, match="AccessDenied"):
+            lifecheck(config, probe, tmp_path)
+        stubber.assert_no_pending_responses()
 
-    assert not remote_files
 
-
-def test_post_reboot_partial_upload_cleans_both_probes(tmp_path: Path, native_mount_descriptor: str) -> None:
-    """Both probe prefixes are removed when the second, post-reboot transfer fails."""
+def test_post_reboot_upload_failure_cleans_both_probes(tmp_path: Path, storage_service_descriptor: str) -> None:
+    """Both probe keys are removed when the second, post-reboot upload fails."""
     config = ArtifactsConfig(
         allow_reboot=True,
         reboot_timeout=30,
@@ -60,59 +56,60 @@ def test_post_reboot_partial_upload_cleans_both_probes(tmp_path: Path, native_mo
         filesystem_id="fs-0963344dcd0f605ed",
         mount_target_ip="10.31.10.250",
     )
-    probe = create_probe(base_dir=tmp_path)
-    remote_files: set[str] = set()
+    probe = create_probe()
     boot_reads = 0
-    uploads = 0
 
     def transport(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        nonlocal boot_reads, uploads
-        stdout = ""
-        if command[0] == "rsync":
-            remote_files.add(str(Path(command[-2]).parent))
-            uploads += 1
-            return subprocess.CompletedProcess(command, 0 if uploads == 1 else 23, stdout="", stderr="partial transfer")
+        nonlocal boot_reads
         remote = command[-1]
-        if "rm -rf" in remote:
-            relative = Path(shlex.split(remote)[-1]).relative_to(config.mount_point)
-            remote_files.discard(str(relative))
-        elif "boot_id" in remote:
+        stdout = ""
+        if "boot_id" in remote:
             boot_reads += 1
             stdout = "old-boot\n" if boot_reads == 1 else "new-boot\n"
         elif "systemctl reboot" in remote:
             pass
         elif "readlink" in remote:
-            stdout = "/var/mnt/s3files\n"
+            stdout = "/var/mnt/artifacts\n"
         elif "findmnt --json" in remote:
-            stdout = '{"filesystems": [{"target": "/var/mnt/s3files", "fstype": "nfs4"}]}'
-        elif "findmnt --fstab" in remote:
-            return subprocess.CompletedProcess(command, 1, stdout="", stderr="No storage entry in fstab")
-        elif "systemctl show" in remote and "systemctl cat" in remote:
-            stdout = native_mount_descriptor
+            stdout = '{"filesystems": [{"target": "/var/mnt/artifacts", "fstype": "nfs4", "options": "ro,vers=4.1"}]}'
+        elif "systemctl show" in remote:
+            stdout = storage_service_descriptor
         else:
-            raise AssertionError(f"Unexpected transport operation: {command[0]}")
+            raise AssertionError(f"Unexpected transport operation: {remote}")
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
 
-    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="offline", aws_secret_access_key="offline")
-    content = probe.content.encode()
+    client = offline_client()
+    uploaded: list[str] = []
+    deleted: list[str] = []
+    client.meta.events.register("provide-client-params.s3.PutObject", lambda params, **_: uploaded.append(params["Key"]))
+    client.meta.events.register("provide-client-params.s3.DeleteObject", lambda params, **_: deleted.append(params["Key"]))
     with Stubber(client) as stubber, patch("subprocess.run", side_effect=transport), patch("boto3.Session") as session:
         session.return_value.client.return_value = client
-        stubber.add_response("get_object", {"Body": StreamingBody(BytesIO(content), len(content))})
+        stubber.add_response("put_object", {})
+        stubber.add_client_error("put_object", service_error_code="AccessDenied", http_status_code=403)
+        stubber.add_response("delete_object", {})
+        stubber.add_response("delete_object", {})
         with patch("requests.get", return_value=SimpleNamespace(status_code=200, text=probe.content)), patch(
             "time.sleep",
         ), patch("time.time", side_effect=itertools.count()), patch("time.monotonic", side_effect=itertools.count()):
-            with pytest.raises(AssertionError, match="Post-reboot upload failed"):
-                run_reboot_lifecheck(config, (probe, tmp_path), tmp_path)
+            with pytest.raises(ClientError, match="AccessDenied"):
+                run_reboot_lifecheck(config, probe, tmp_path)
         stubber.assert_no_pending_responses()
 
-    assert uploads == 2
-    assert not remote_files
+    assert len(uploaded) == 2
+    # Cleanup runs in reverse order: the post-reboot probe first.
+    assert deleted == list(reversed(uploaded))
 
 
 def test_cleanup_failure_cannot_pass_silently(tmp_path: Path) -> None:
-    """A failed remote removal is an explicit failure, even after a partial upload."""
+    """A failed delete is an explicit failure, even after a successful read-back."""
     config = ArtifactsConfig(s3_bucket="artifact-test-bucket")
-    probe = create_probe(base_dir=tmp_path)
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 23, stdout="", stderr="denied")):
-        with pytest.raises(GlueError, match="Cannot clean owned probe"):
-            run_upload_lifecheck(config, (probe, tmp_path), tmp_path)
+    probe = create_probe()
+    client = offline_client()
+    with Stubber(client) as stubber, patch("boto3.Session") as session:
+        session.return_value.client.return_value = client
+        stubber.add_response("put_object", {})
+        stubber.add_client_error("delete_object", service_error_code="AccessDenied", http_status_code=403)
+        with patch("requests.get", return_value=SimpleNamespace(status_code=200, text=probe.content)):
+            with pytest.raises(GlueError, match="Cannot clean owned probe"):
+                run_upload_lifecheck(config, probe, tmp_path)

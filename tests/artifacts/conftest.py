@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import shutil
-import tempfile
 import time
-from typing import Generator
 
 import pytest
 
@@ -62,18 +59,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="SSH port (default: 22)",
     )
     group.addoption(
-        "--artifacts-upload-user",
-        action="store",
-        default=os.environ.get("ARTIFACTS_UPLOAD_USER", "artifacts"),
-        help="Restricted SSH upload user (default: artifacts)",
-    )
-    group.addoption(
-        "--artifacts-upload-key",
-        action="store",
-        default=os.environ.get("ARTIFACTS_UPLOAD_KEY"),
-        help="Path to private SSH key for upload user",
-    )
-    group.addoption(
         "--artifacts-admin-user",
         action="store",
         default=os.environ.get("ARTIFACTS_ADMIN_USER", "cloud-user"),
@@ -100,14 +85,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--artifacts-mount-point",
         action="store",
-        default=os.environ.get("ARTIFACTS_MOUNT_POINT", "/mnt/s3files"),
-        help="Mount point of S3 Files on the artifact server (default: /mnt/s3files)",
+        default=os.environ.get("ARTIFACTS_MOUNT_POINT", "/var/mnt/artifacts"),
+        help="Read-only S3 Files mount on the artifact server (default: /var/mnt/artifacts)",
     )
     for option, environment, description in (
         ("filesystem-id", "ARTIFACTS_FILESYSTEM_ID", "Expected S3 Files filesystem ID from deployment outputs"),
         ("mount-target-ip", "ARTIFACTS_MOUNT_TARGET_IP", "Expected mount-target IP from deployment outputs"),
-        ("s3-bucket", "ARTIFACTS_S3_BUCKET", "Expected backing S3 bucket for byte readback"),
-        ("aws-profile", "ARTIFACTS_AWS_PROFILE", "AWS profile with read-only s3:GetObject permission"),
+        ("s3-bucket", "ARTIFACTS_S3_BUCKET", "Backing S3 bucket the probes are uploaded to"),
+        ("aws-profile", "ARTIFACTS_AWS_PROFILE", "AWS profile allowed to put and delete probe objects"),
     ):
         group.addoption(f"--artifacts-{option}", action="store", default=os.environ.get(environment), help=description)
     group.addoption(
@@ -115,7 +100,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store",
         type=int,
         default=int(os.environ.get("ARTIFACTS_S3_SYNC_TIMEOUT", "300")),
-        help="Maximum wait for asynchronous S3 synchronization (seconds, default 300)",
+        help="Maximum wait for an uploaded probe to appear on the mount (seconds, default 300)",
     )
     group.addoption(
         "--artifacts-allow-reboot",
@@ -144,8 +129,6 @@ def artifacts_config(request: pytest.FixtureRequest) -> ArtifactsConfig:
         http_port=request.config.getoption("--artifacts-http-port"),
         https_port=request.config.getoption("--artifacts-https-port"),
         ssh_port=request.config.getoption("--artifacts-ssh-port"),
-        upload_user=request.config.getoption("--artifacts-upload-user"),
-        upload_key_path=request.config.getoption("--artifacts-upload-key"),
         admin_user=request.config.getoption("--artifacts-admin-user"),
         admin_key_path=request.config.getoption("--artifacts-admin-key"),
         known_hosts_path=request.config.getoption("--artifacts-known-hosts"),
@@ -175,49 +158,22 @@ def artifact_dir(artifacts_config: ArtifactsConfig) -> Path:
 
 
 @pytest.fixture
-def probe_workspace(artifact_dir: Path) -> Generator[tuple[ProbePayload, Path], None, None]:
-    """Fixture that generates a unique test probe in a local temporary workspace.
+def probe() -> ProbePayload:
+    """Fixture that generates a unique test probe.
 
-    :param artifact_dir: Artifact log directory.
-    :returns: Tuple of (ProbePayload, temp_dir Path).
+    :returns: ProbePayload instance.
     """
-    temp_dir = Path(tempfile.mkdtemp(prefix="tft-probe-", dir=artifact_dir))
-    probe = create_probe(base_dir=temp_dir)
-    try:
-        yield probe, temp_dir
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+    return create_probe()
 
 
 @pytest.fixture
-def native_mount_unit() -> str:
-    """Native mount configuration emitted by TFT-4795's render-artifacts-mount."""
-    return """[Unit]
-Description=Testing Farm artifacts S3 Files storage
-After=network-online.target
-Wants=network-online.target
-
-[Mount]
-What=fs-0963344dcd0f605ed:/
-Where=/var/mnt/s3files
-Type=s3files
-Options=_netdev,nofail,mounttargetip=10.31.10.250
-
-[Install]
-WantedBy=remote-fs.target
-"""
-
-
-@pytest.fixture
-def native_mount_descriptor(native_mount_unit: str) -> str:
-    """Read-only systemctl state followed by the effective native unit and drop-ins."""
+def storage_service_descriptor() -> str:
+    """Read-only systemctl state of artifacts.service followed by the cloud-init storage settings."""
     return (
-        "Id=var-mnt-s3files.mount\n"
         "LoadState=loaded\n"
         "ActiveState=active\n"
         "UnitFileState=enabled\n"
-        "FragmentPath=/usr/lib/systemd/system/var-mnt-s3files.mount\n"
-        "NeedDaemonReload=no\n"
-        "\n--- unit configuration ---\n"
-        f"# /usr/lib/systemd/system/var-mnt-s3files.mount\n{native_mount_unit}"
+        "\n--- storage settings ---\n"
+        "ARTIFACTS_FILESYSTEM_ID=fs-0963344dcd0f605ed\n"
+        "ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250\n"
     )

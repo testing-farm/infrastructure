@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import configparser
 import dataclasses
 import hashlib
 import json
@@ -20,7 +19,7 @@ import uuid
 
 import boto3
 from botocore.config import Config as AWSClientConfig
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from gluetool import GlueError
 from gluetool.result import Result
 from gluetool.utils import wait
@@ -38,20 +37,19 @@ class ArtifactsConfig:
     :param http_port: Port for HTTP service.
     :param https_port: Port for HTTPS service.
     :param ssh_port: Port for SSH service.
-    :param upload_user: Username for restricted rsync-over-SSH uploads.
-    :param upload_key_path: Path to private SSH key for upload user.
     :param admin_user: Username for administrative SSH access (mount inspect, reboot).
     :param admin_key_path: Path to private SSH key for admin user.
     :param known_hosts_path: Independently verified SSH host keys (otherwise use SSH configuration).
     :param ca_cert_path: Path to custom CA certificate for TLS validation.
-    :param s3_bucket: Expected backing bucket from deployment outputs.
-    :param aws_profile: Optional AWS profile for read-only S3 verification.
-    :param s3_sync_timeout: Maximum wait for asynchronous S3 synchronization.
+    :param mount_point: Read-only S3 Files mount served by nginx.
+    :param s3_bucket: Backing bucket from deployment outputs, where probes are uploaded like worker artifacts.
+    :param aws_profile: Optional AWS profile allowed to put and delete objects under the probe namespace.
+    :param s3_sync_timeout: Maximum wait for an uploaded object to reach the mounted filesystem.
     :param filesystem_id: Expected S3 Files filesystem from deployment outputs.
     :param mount_target_ip: Expected mount-target IP from deployment outputs.
     :param probe_namespace: Directory prefix under artifacts root for probe testing.
     :param request_timeout: Timeout in seconds for HTTP/HTTPS requests.
-    :param ssh_timeout: Timeout in seconds for SSH/rsync commands.
+    :param ssh_timeout: Timeout in seconds for SSH commands.
     :param reboot_timeout: Max seconds to wait for reboot completion.
     :param reboot_poll_interval: Interval in seconds between reboot polling checks.
     :param allow_reboot: Whether reboot testing is explicitly authorized.
@@ -64,8 +62,6 @@ class ArtifactsConfig:
     http_port: int = 80
     https_port: int = 443
     ssh_port: int = 22
-    upload_user: str = "artifacts"
-    upload_key_path: Optional[str] = None
     admin_user: str = "cloud-user"
     admin_key_path: Optional[str] = None
     known_hosts_path: Optional[str] = None
@@ -75,7 +71,7 @@ class ArtifactsConfig:
     ssh_timeout: float = 15.0
     reboot_timeout: int = 300
     reboot_poll_interval: int = 5
-    mount_point: str = "/mnt/s3files"
+    mount_point: str = "/var/mnt/artifacts"
     filesystem_id: Optional[str] = None
     mount_target_ip: Optional[str] = None
     s3_bucket: Optional[str] = None
@@ -96,7 +92,6 @@ class ProbePayload:
     :param filename: Probe file name.
     :param content: Text content of the probe file.
     :param content_sha256: Hex digest of SHA256 hash of probe content.
-    :param local_path: Local filesystem path where probe is written prior to upload.
     """
 
     probe_id: str
@@ -105,7 +100,11 @@ class ProbePayload:
     filename: str
     content: str
     content_sha256: str
-    local_path: Optional[Path] = None
+
+    @property
+    def key(self) -> str:
+        """S3 object key, which is also the path under the served root."""
+        return f"{self.relative_dir}/{self.filename}"
 
 
 @dataclasses.dataclass
@@ -215,11 +214,10 @@ def run_command(
     )
 
 
-def create_probe(namespace: str = "probe-lifecheck", base_dir: Optional[Path] = None) -> ProbePayload:
-    """Generate a unique probe payload and optional local file.
+def create_probe(namespace: str = "probe-lifecheck") -> ProbePayload:
+    """Generate a unique probe payload.
 
     :param namespace: Prefix directory under artifacts root.
-    :param base_dir: Optional base directory to write the local probe file.
     :returns: ProbePayload instance.
     """
     probe_id = str(uuid.uuid4())
@@ -238,14 +236,6 @@ def create_probe(namespace: str = "probe-lifecheck", base_dir: Optional[Path] = 
     )
     final_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
 
-    local_path = None
-    if base_dir is not None:
-        local_dir = base_dir / relative_dir
-        local_dir.mkdir(parents=True, exist_ok=True)
-        local_path = local_dir / filename
-        with open(local_path, "w", encoding="utf-8") as fh:
-            fh.write(content)
-
     return ProbePayload(
         probe_id=probe_id,
         created_at=created_at,
@@ -253,7 +243,6 @@ def create_probe(namespace: str = "probe-lifecheck", base_dir: Optional[Path] = 
         filename=filename,
         content=content,
         content_sha256=final_sha256,
-        local_path=local_path,
     )
 
 
@@ -378,47 +367,50 @@ def _build_ssh_cmd(
     return cmd
 
 
-def upload_probe_rsync(
+def s3_client(config: ArtifactsConfig) -> Any:
+    """Create an S3 client for the configured profile, without SDK retries.
+
+    :param config: Configuration containing the AWS profile and request timeout.
+    :returns: boto3 S3 client.
+    """
+    return boto3.Session(profile_name=config.aws_profile).client(
+        "s3",
+        config=AWSClientConfig(
+            connect_timeout=config.request_timeout,
+            read_timeout=config.request_timeout,
+            retries={"total_max_attempts": 1},
+        ),
+    )
+
+
+def upload_probe_s3(
     config: ArtifactsConfig,
     probe: ProbePayload,
-    temp_dir: Path,
     log_dir: Optional[Path] = None,
-) -> CommandResult:
-    """Upload a public probe via restricted rsync-over-SSH without opening local files.
+    client: Any = None,
+) -> None:
+    """Upload a probe to the backing bucket, the same way workers upload artifacts.
 
-    Receiver-side directory/file modes are normalized independently of local umask.
-
-    :param config: ArtifactsConfig instance.
-    :param probe: ProbePayload instance with local file created.
-    :param temp_dir: Temporary directory containing probe local structure.
-    :param log_dir: Directory to store command logs.
-    :returns: CommandResult of the rsync invocation.
+    :param config: Configuration containing the bucket and AWS profile.
+    :param probe: Probe to upload.
+    :param log_dir: Directory for upload diagnostics.
+    :param client: Optional SDK client at the external API boundary.
+    :raises ValueError: If the bucket is not configured.
+    :raises ClientError: If S3 rejects the upload.
     """
-    if probe.local_path is None or not probe.local_path.exists():
-        raise ValueError("Probe local file does not exist. Call create_probe with base_dir first.")
-
-    ssh_cmd = _build_ssh_cmd(config.ssh_port, config.upload_key_path, config.ssh_timeout, config.known_hosts_path)
-
-    # Target upload path with --relative: base root on remote host
-    remote_target = f"{config.upload_user}@{config.host}:"
-    rel_file_path = str(probe.local_path.relative_to(temp_dir))
-    cmd = [
-        "rsync",
-        "-avz",
-        "--relative",
-        "--chmod=D755,F644",
-        "-e", shlex.join(ssh_cmd),
-        rel_file_path,
-        remote_target,
-    ]
-
-    return run_command(
-        cmd,
-        timeout=config.ssh_timeout,
-        cwd=temp_dir,
-        log_dir=log_dir,
-        log_prefix="rsync-upload",
+    if not config.s3_bucket:
+        raise ValueError("Set --artifacts-s3-bucket to the deployment's backing bucket")
+    client = client or s3_client(config)
+    client.put_object(
+        Bucket=config.s3_bucket,
+        Key=probe.key,
+        Body=probe.content.encode("utf-8"),
+        ContentType="text/plain",
     )
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / f"s3-upload-{probe.probe_id}.log").open("a", encoding="utf-8") as log:
+            log.write(f"{time.time():.3f} uploaded s3://{config.s3_bucket}/{probe.key}\n")
 
 
 def fetch_probe_https(
@@ -426,16 +418,14 @@ def fetch_probe_https(
     probe: ProbePayload,
     log_dir: Optional[Path] = None,
 ) -> tuple[int, str, float, bool]:
-    """Perform immediate single-attempt HTTPS retrieval of uploaded probe.
-
-    Bound by request_timeout; strictly does not retry upon failure.
+    """Perform a single HTTPS retrieval of an uploaded probe.
 
     :param config: ArtifactsConfig instance.
     :param probe: ProbePayload instance to retrieve.
     :param log_dir: Optional log directory for diagnostic artifacts.
     :returns: Tuple of (status_code, response_body, latency_ms, content_matches).
     """
-    url = f"https://{config.host}:{config.https_port}/{probe.relative_dir}/{probe.filename}"
+    url = f"https://{config.host}:{config.https_port}/{probe.key}"
     verify: Any = config.ca_cert_path if config.ca_cert_path else True
 
     start_time = time.monotonic()
@@ -454,7 +444,7 @@ def fetch_probe_https(
         response_body = response.text
         content_matches = (status_code == 200 and response_body == probe.content)
     except requests.RequestException as exc:
-        logger.error(f"First-attempt HTTPS fetch failed for {url}: {exc}")
+        logger.error(f"HTTPS fetch failed for {url}: {exc}")
         response_body = f"Fetch error: {exc}"
 
     latency_ms = (time.monotonic() - start_time) * 1000.0
@@ -473,69 +463,36 @@ def fetch_probe_https(
     return status_code, response_body, latency_ms, content_matches
 
 
-def verify_probe_s3(
+def wait_probe_https(
     config: ArtifactsConfig,
     probe: ProbePayload,
     log_dir: Optional[Path] = None,
-    client: Any = None,
-) -> bool:
-    """Verify eventual byte equality in the expected backing bucket, without S3 writes.
+) -> tuple[int, str, bool]:
+    """Wait until an object uploaded to S3 is served over HTTPS from the mounted filesystem.
 
-    :param config: Configuration containing the expected bucket and AWS profile.
-    :param probe: Unique uploaded probe whose exact bytes must reach S3.
-    :param log_dir: Directory for bounded synchronization diagnostics.
-    :param client: Optional SDK client at the external API boundary.
-    :returns: Whether expected bytes became visible before the deadline.
-    :raises ValueError: If the expected bucket is not configured.
-    :raises ClientError: For errors other than a not-yet-synchronized object.
+    S3 Files imports new objects asynchronously, so only ``404 Not Found`` is retried,
+    up to ``s3_sync_timeout``. Any other answer, including a wrong body, ends the wait.
+
+    :param config: ArtifactsConfig instance.
+    :param probe: Probe uploaded with :py:func:`upload_probe_s3`.
+    :param log_dir: Directory for per-attempt HTTPS diagnostics.
+    :returns: Tuple of (status_code, response_body, content_matches) of the last attempt.
     """
-    if not config.s3_bucket:
-        raise ValueError("Set --artifacts-s3-bucket to the deployment's backing bucket")
-    if client is None:
-        client = boto3.Session(profile_name=config.aws_profile).client(
-            "s3",
-            config=AWSClientConfig(
-                connect_timeout=config.request_timeout,
-                read_timeout=config.request_timeout,
-                retries={"total_max_attempts": 1},
-            ),
-        )
-    key = f"{probe.relative_dir}/{probe.filename}"
-    expected = probe.content.encode("utf-8")
+    last: tuple[int, str, bool] = (-1, "", False)
 
-    def check_object() -> Result[bool, str]:
-        verified = False
-        try:
-            response = client.get_object(Bucket=config.s3_bucket, Key=key)
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] not in ("NoSuchKey", "404"):
-                raise
-            diagnostic = "Owned probe is not yet visible in S3"
-        else:
-            body = response["Body"]
-            try:
-                content = body.read(len(expected) + 1)
-            finally:
-                body.close()
-            if content == expected:
-                verified = True
-                diagnostic = "Expected probe bytes are durable in S3"
-            else:
-                diagnostic = f"S3 probe bytes differ (sha256={hashlib.sha256(content).hexdigest()})"
-        if log_dir is not None:
-            log_dir.mkdir(parents=True, exist_ok=True)
-            with (log_dir / f"s3-sync-{probe.probe_id}.log").open("a", encoding="utf-8") as log:
-                log.write(f"{time.time():.3f} s3://{config.s3_bucket}/{key}: {diagnostic}\n")
-        if verified:
-            return Result.Ok(True)
-        return Result.Error(diagnostic)
+    def check_probe() -> Result[bool, str]:
+        nonlocal last
+        status, body, _, matches = fetch_probe_https(config, probe, log_dir)
+        last = (status, body, matches)
+        if status == 404:
+            return Result.Error(f"Probe {probe.key} is not yet visible on the mounted filesystem")
+        return Result.Ok(True)
 
     try:
-        wait("artifact probe S3 synchronization", check_object, timeout=config.s3_sync_timeout, tick=5)
+        wait("artifact probe S3 Files synchronization", check_probe, timeout=config.s3_sync_timeout, tick=5)
     except GlueError as exc:
-        logger.error(f"S3 synchronization failed for owned probe {key}: {exc}")
-        return False
-    return True
+        logger.error(f"Probe {probe.key} did not appear over HTTPS: {exc}")
+    return last
 
 
 def check_autoindex(
@@ -598,89 +555,6 @@ def check_cors_headers(
         }
 
 
-def _rrsync_rejected(result: CommandResult, reason: str) -> bool:
-    """Recognize a forced-command rejection, not a transport or authentication failure.
-
-    :param result: Completed SSH or rsync command.
-    :param reason: Expected diagnostic from the image's rrsync forced command.
-    :returns: Whether rrsync rejected the requested operation for this reason.
-    """
-    return (
-        not result.timed_out
-        and 0 < result.exit_code < 255
-        and any("rrsync" in line and reason in line for line in result.stderr.splitlines())
-    )
-
-
-def check_restricted_ssh_access(
-    config: ArtifactsConfig,
-    log_dir: Optional[Path] = None,
-) -> dict[str, Any]:
-    """Verify that interactive shell and unauthorized commands are rejected by restricted SSH.
-
-    :param config: ArtifactsConfig instance.
-    :param log_dir: Optional log directory.
-    :returns: Dictionary summarizing rejection results.
-    """
-    ssh_cmd = _build_ssh_cmd(config.ssh_port, config.upload_key_path, config.ssh_timeout, config.known_hosts_path)
-
-    # No remote command sends a shell request. Disable PTY allocation so a no-pty
-    # restriction alone cannot stand in for rejection by the forced command.
-    cmd_shell = [*ssh_cmd, "-T", f"{config.upload_user}@{config.host}"]
-    res_shell = run_command(cmd_shell, timeout=config.ssh_timeout, log_dir=log_dir, log_prefix="ssh-reject-shell")
-
-    # Test 2: Arbitrary command (cat /etc/passwd)
-    cmd_cat = [*ssh_cmd, f"{config.upload_user}@{config.host}", "cat /etc/passwd"]
-    res_cat = run_command(cmd_cat, timeout=config.ssh_timeout, log_dir=log_dir, log_prefix="ssh-reject-cmd")
-
-    shell_rejected = _rrsync_rejected(res_shell, "Not invoked via sshd")
-    cmd_rejected = _rrsync_rejected(res_cat, "SSH_ORIGINAL_COMMAND does not run rsync")
-
-    return {
-        "shell_rejected": shell_rejected,
-        "command_rejected": cmd_rejected,
-        "shell_exit_code": res_shell.exit_code,
-        "shell_stderr": res_shell.stderr,
-        "command_exit_code": res_cat.exit_code,
-        "command_stderr": res_cat.stderr,
-    }
-
-
-def check_rsync_write_only(
-    config: ArtifactsConfig,
-    probe: ProbePayload,
-    temp_dir: Path,
-    log_dir: Optional[Path] = None,
-) -> dict[str, Any]:
-    """Attempt to download an uploaded probe using the restricted upload identity.
-
-    :param config: ArtifactsConfig instance.
-    :param probe: Probe whose successful upload and HTTPS read-back have been verified.
-    :param temp_dir: Local workspace for any unexpectedly accepted download.
-    :param log_dir: Directory to retain complete rsync diagnostics.
-    :returns: Download rejection status, exit code, and stderr.
-    """
-    ssh_cmd = _build_ssh_cmd(config.ssh_port, config.upload_key_path, config.ssh_timeout, config.known_hosts_path)
-    remote_source = f"{config.upload_user}@{config.host}:{probe.relative_dir}/{probe.filename}"
-    res = run_command(
-        [
-            "rsync", "-avz",
-            "-e", shlex.join(ssh_cmd),
-            remote_source,
-            f"download-{probe.probe_id}.txt",
-        ],
-        timeout=config.ssh_timeout,
-        cwd=temp_dir,
-        log_dir=log_dir,
-        log_prefix="rsync-reject-download",
-    )
-    return {
-        "download_rejected": _rrsync_rejected(res, "reading from write-only server is not allowed"),
-        "exit_code": res.exit_code,
-        "stderr": res.stderr,
-    }
-
-
 def run_admin_ssh_command(
     config: ArtifactsConfig,
     remote_cmd: str,
@@ -705,17 +579,16 @@ def check_mount_status(
     mount_point: Optional[str] = None,
     log_dir: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Inspect the exact canonical NFSv4 mount without requiring admin write access.
+    """Inspect the read-only NFSv4 mount served by nginx.
 
-    When expected backend IDs are supplied, also validate the loaded, active,
-    persistently enabled native mount unit and its effective configuration.
-    Upload permissions are verified by the authenticated rsync probe, not by the
-    administrative identity used to inspect the filesystem.
+    When expected backend IDs are supplied, also validate that the image's
+    ``artifacts.service`` is loaded, active and enabled, and that the settings
+    cloud-init wrote to ``/etc/sysconfig/artifacts`` name the expected backend.
 
     :param config: ArtifactsConfig instance.
     :param mount_point: Target mount point path (defaults to config.mount_point).
     :param log_dir: Optional log directory.
-    :returns: Mount presence, backend match, canonical path, filesystem type, source and options.
+    :returns: Mount presence, read-only flag, backend match, canonical path, filesystem type, source and options.
     """
     target_mount = mount_point or config.mount_point
     resolved = run_admin_ssh_command(
@@ -729,7 +602,6 @@ def check_mount_status(
     res = resolved
     error = resolved.stderr
     if resolved.exit_code == 0 and not resolved.timed_out and canonical_mount.startswith("/"):
-        # Inspect the mounted directory without using an administrator write probe.
         res = run_admin_ssh_command(
             config,
             f"stat -- {shlex.quote(canonical_mount + '/.')} >/dev/null && "
@@ -759,51 +631,43 @@ def check_mount_status(
         and entry.get("target") == canonical_mount
         and entry.get("fstype") == "nfs4"
     ), {})
+    read_only = "ro" in str(filesystem.get("options", "")).split(",")
     expected_backend = False
     if filesystem and config.filesystem_id and config.mount_target_ip:
         descriptor = run_admin_ssh_command(
             config,
             "test -x /sbin/mount.s3files && rpm -q amazon-efs-utils >/dev/null && "
-            f"unit=$(systemd-escape --path --suffix=mount -- {shlex.quote(canonical_mount)}) && "
-            "systemctl show --no-pager --property=Id,LoadState,ActiveState,UnitFileState,FragmentPath,NeedDaemonReload \"$unit\" && "
-            "printf '\\n--- unit configuration ---\\n' && systemctl cat --no-pager \"$unit\"",
+            "systemctl show --no-pager --property=LoadState,ActiveState,UnitFileState artifacts.service && "
+            "printf '\\n--- storage settings ---\\n' && cat /etc/sysconfig/artifacts",
             log_dir=log_dir,
             log_prefix="mount-backend",
         )
-        state_text, separator, unit_text = descriptor.stdout.partition("\n--- unit configuration ---\n")
-        backend_error = ""
+        state_text, separator, settings_text = descriptor.stdout.partition("\n--- storage settings ---\n")
         if descriptor.exit_code == 0 and not descriptor.timed_out and separator:
             state = dict(line.split("=", 1) for line in state_text.splitlines() if "=" in line)
-            unit_config = configparser.ConfigParser(interpolation=None, strict=False)
-            unit_config.optionxform = str
-            try:
-                # systemctl cat includes the fragment and ordered drop-ins; the last scalar setting wins.
-                unit_config.read_string(unit_text)
-            except configparser.Error as exc:
-                backend_error = f"Invalid native mount configuration for {canonical_mount}: {exc}"
-            else:
-                options: dict[str, str] = {}
-                for option in unit_config.get("Mount", "Options", fallback="").split(","):
-                    name, _, value = option.strip().partition("=")
-                    options[name] = value
-                expected_backend = (
-                    state.get("LoadState") == "loaded"
-                    and state.get("ActiveState") == "active"
-                    and state.get("UnitFileState") == "enabled"
-                    and state.get("NeedDaemonReload") == "no"
-                    and unit_config.get("Mount", "What", fallback="") == f"{config.filesystem_id}:/"
-                    and unit_config.get("Mount", "Where", fallback="") == canonical_mount
-                    and unit_config.get("Mount", "Type", fallback="") == "s3files"
-                    and {"_netdev", "nofail"}.issubset(options)
-                    and options.get("mounttargetip") == config.mount_target_ip
-                )
-        if not expected_backend:
-            error = descriptor.stderr or backend_error or (
-                "Native mount unit is not loaded, active, enabled, current, or configured for the expected S3 Files backend"
+            # Like systemd's EnvironmentFile, the last assignment wins.
+            settings = dict(
+                line.strip().split("=", 1) for line in settings_text.splitlines()
+                if "=" in line and not line.lstrip().startswith("#")
             )
+            expected_backend = (
+                state.get("LoadState") == "loaded"
+                and state.get("ActiveState") == "active"
+                and state.get("UnitFileState") == "enabled"
+                and settings.get("ARTIFACTS_FILESYSTEM_ID") == config.filesystem_id
+                and settings.get("ARTIFACTS_MOUNT_TARGET_IP") == config.mount_target_ip
+            )
+        if not expected_backend:
+            error = descriptor.stderr or (
+                "artifacts.service is not loaded, active and enabled, "
+                "or /etc/sysconfig/artifacts does not name the expected S3 Files backend"
+            )
+    elif filesystem and not read_only:
+        error = f"Storage at {canonical_mount} is mounted read-write: {filesystem.get('options', '')}"
 
     return {
         "mount_present": bool(filesystem),
+        "read_only": read_only,
         "expected_backend": expected_backend,
         "fstype": filesystem.get("fstype", "unknown"),
         "source": filesystem.get("source", ""),
@@ -813,56 +677,6 @@ def check_mount_status(
         "stdout": res.stdout,
         "stderr": error,
     }
-
-
-def initialize_storage_root(
-    config: ArtifactsConfig,
-    log_dir: Optional[Path] = None,
-) -> CommandResult:
-    """Initialize ownership of the verified mounted root, never its contents.
-
-    This is an explicit operator action, not part of any lifecheck.
-
-    :param config: Expected backend and verified administrator SSH identity.
-    :param log_dir: Directory for complete command diagnostics.
-    :returns: Successful initialization command result, including root metadata.
-    :raises GlueError: If required inputs, mount validation or initialization fail.
-    """
-    if not all((config.admin_key_path, config.known_hosts_path, config.filesystem_id, config.mount_target_ip)):
-        raise GlueError("Storage initialization requires the admin key, verified known hosts, filesystem ID and mount-target IP")
-
-    mount = check_mount_status(config, log_dir=log_dir)
-    if not mount["mount_present"] or not mount["expected_backend"]:
-        raise GlueError(f"Refusing storage initialization: expected persistent NFS backend is not ready: {mount['stderr']}")
-    canonical_mount = mount["canonical_mount_point"]
-    if not canonical_mount.startswith("/") or canonical_mount == "/":
-        raise GlueError(f"Refusing storage initialization at invalid data mount: {canonical_mount!r}")
-
-    upload_user = shlex.quote(config.upload_user)
-    # Pin the working directory to the verified filesystem, then recheck readiness.
-    # Even a lazy unmount cannot redirect chown of '.' onto the underlying local directory.
-    command = (
-        f"set -eu; cd -- {shlex.quote(canonical_mount)}; "
-        '/usr/local/libexec/check-artifacts-mount "$PWD"; '
-        'test "$(stat -c %d:%i .)" = "$(stat -c %d:%i "$PWD")" || '
-        '{ echo "Mount changed while pinning the storage root" >&2; exit 1; }; '
-        f"uid=$(id -u -- {upload_user}); gid=$(id -g -- {upload_user}); "
-        'test "$uid" -ne 0 || { echo "Refusing root upload identity" >&2; exit 1; }; '
-        'stat -c "Before: %u:%g %a %n" .; '
-        'sudo -n chown --no-dereference -- "$uid:$gid" .; '
-        f"sudo -n -u {upload_user} test -w . || "
-        '{ echo "Upload identity cannot write the mounted root" >&2; exit 1; }; '
-        'sudo -n -u nginx test -r . && sudo -n -u nginx test -x . || '
-        '{ echo "nginx cannot read/search the mounted root" >&2; exit 1; }; '
-        'stat -c "After: %u:%g %a %n" .'
-    )
-    result = run_admin_ssh_command(config, command, log_dir=log_dir, log_prefix="initialize-storage")
-    if result.exit_code != 0 or result.timed_out:
-        raise GlueError(
-            f"Storage initialization failed at {canonical_mount} (exit {result.exit_code}, "
-            f"timed out: {result.timed_out}); inspect initialization logs: {result.stderr}"
-        )
-    return result
 
 
 def get_boot_id(
@@ -922,7 +736,7 @@ def reboot_and_wait(
 
         new_boot_id = boot_id
         mount = check_mount_status(config, log_dir=log_dir)
-        if not mount["mount_present"] or (
+        if not mount["mount_present"] or not mount["read_only"] or (
             config.filesystem_id and config.mount_target_ip and not mount["expected_backend"]
         ):
             return Result.Error(
@@ -950,34 +764,41 @@ def cleanup_probe(
     config: ArtifactsConfig,
     probe: ProbePayload,
     log_dir: Optional[Path] = None,
+    client: Any = None,
 ) -> bool:
-    """Targeted cleanup of the run's unique probe directory only.
+    """Targeted cleanup of the run's unique probe object only.
 
-    Confined strictly to `probe.relative_dir` under `probe_namespace`.
+    Confined strictly to `probe.relative_dir` under `probe_namespace`. The server
+    mounts the storage read-only, so the probe is removed from the bucket.
 
     :param config: ArtifactsConfig instance.
     :param probe: ProbePayload instance to delete.
     :param log_dir: Optional log directory.
+    :param client: Optional SDK client at the external API boundary.
     :returns: True if cleanup succeeded, False otherwise.
     """
     # Strict path check: relative_dir must live under the configured probe_namespace and not contain traversal
     if not probe.relative_dir.startswith(f"{config.probe_namespace}/") or ".." in probe.relative_dir:
         logger.error(f"Refusing to cleanup invalid probe path: {probe.relative_dir}")
         return False
-
-    # Probes are uploaded by the restricted upload user, so the admin user needs sudo to remove them.
-    remote_cmd = f"sudo -n rm -rf -- {shlex.quote(f'{config.mount_point}/{probe.relative_dir}')}"
-    res = run_admin_ssh_command(
-        config,
-        remote_cmd,
-        log_dir=log_dir,
-        log_prefix="cleanup-probe",
-    )
-
-    if res.exit_code != 0 or res.timed_out:
-        logger.warning(f"Probe cleanup failed for {probe.relative_dir}: {res.stderr}")
+    if not config.s3_bucket:
+        logger.error(f"Cannot clean probe {probe.key}: no S3 bucket configured")
         return False
-    return True
+
+    try:
+        (client or s3_client(config)).delete_object(Bucket=config.s3_bucket, Key=probe.key)
+    except (BotoCoreError, ClientError) as exc:
+        logger.warning(f"Probe cleanup failed for {probe.key}: {exc}")
+        diagnostic = f"cleanup failed: {exc}"
+        result = False
+    else:
+        diagnostic = "deleted"
+        result = True
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        with (log_dir / f"cleanup-probe-{probe.probe_id}.log").open("a", encoding="utf-8") as log:
+            log.write(f"{time.time():.3f} s3://{config.s3_bucket}/{probe.key}: {diagnostic}\n")
+    return result
 
 
 @contextmanager
@@ -989,7 +810,7 @@ def cleanup_probe_on_exit(
     """Confine cleanup to an owned probe even when upload or later checks fail.
 
     :param config: ArtifactsConfig instance.
-    :param probe: Probe to clean, including partially transferred files.
+    :param probe: Probe to clean, including one whose upload failed.
     :param log_dir: Directory for complete cleanup diagnostics.
     :raises GlueError: If cleanup fails; a lifecheck must not silently leave data.
     """

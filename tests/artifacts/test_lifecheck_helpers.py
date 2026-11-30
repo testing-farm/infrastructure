@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 import json
 from pathlib import Path
-import shutil
 import ssl
 import subprocess
 import time
@@ -23,8 +22,6 @@ from tests.artifacts.helpers import (
     check_http_redirect,
     check_https_tls,
     check_mount_status,
-    check_restricted_ssh_access,
-    check_rsync_write_only,
     cleanup_probe,
     create_probe,
     fetch_probe_https,
@@ -34,7 +31,6 @@ from tests.artifacts.helpers import (
     run_admin_ssh_command,
     run_command,
     sanitize_command,
-    upload_probe_rsync,
 )
 
 
@@ -45,16 +41,15 @@ def test_sanitize_command() -> None:
     assert sanitized == ["ssh", "-i", "[REDACTED]", "-p", "22", "user@host", "echo", "hi"]
 
 
-def test_probe_creation(tmp_path: Path) -> None:
-    """Test unique probe payload generation and local file creation."""
-    probe = create_probe(namespace="probe-test", base_dir=tmp_path)
+def test_probe_creation() -> None:
+    """Test unique probe payload generation."""
+    probe = create_probe(namespace="probe-test")
     assert probe.probe_id
     assert probe.relative_dir.startswith("probe-test/probe-")
     assert probe.filename == "probe.txt"
+    assert probe.key == f"{probe.relative_dir}/probe.txt"
     assert "Testing Farm Artifact Server Lifecheck Probe" in probe.content
-    assert probe.local_path is not None
-    assert probe.local_path.exists()
-    assert probe.local_path.read_text(encoding="utf-8") == probe.content
+    assert create_probe().probe_id != probe.probe_id
 
 
 def test_run_command_success(tmp_path: Path) -> None:
@@ -153,76 +148,10 @@ def test_admin_ssh_requires_verified_host_and_selected_identity() -> None:
     assert "ForwardAgent=no" in command
 
 
-def test_upload_probe_rsync_command_construction(tmp_path: Path) -> None:
-    """Test rsync upload helper builds the proper command with cwd and SSH options."""
-    config = ArtifactsConfig(
-        host="10.0.1.50",
-        ssh_port=2222,
-        upload_user="custom-user",
-        upload_key_path="/path/to/key",
-    )
-    probe = create_probe(base_dir=tmp_path)
-
-    with patch("tests.artifacts.helpers.run_command") as mock_run_cmd:
-        mock_run_cmd.return_value = CommandResult(command=[], exit_code=0, stdout="", stderr="", duration_seconds=0.1)
-        res = upload_probe_rsync(config, probe, temp_dir=tmp_path, log_dir=tmp_path)
-        assert res.exit_code == 0
-
-        called_cmd = mock_run_cmd.call_args[0][0]
-        called_kwargs = mock_run_cmd.call_args[1]
-        assert "rsync" in called_cmd[0]
-        assert called_cmd[-1] == "custom-user@10.0.1.50:"
-        assert "--chmod=D755,F644" in called_cmd
-        ssh_command = called_cmd[called_cmd.index("-e") + 1]
-        assert "-p 2222" in ssh_command
-        assert "-i /path/to/key" in ssh_command
-        assert called_kwargs["cwd"] == tmp_path
-
-
-@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync is required for transfer-mode regression")
-def test_upload_probe_public_modes_preserve_private_workspace(tmp_path: Path) -> None:
-    """Real rsync makes only the transferred probe public, irrespective of source umask."""
-    source = tmp_path / "private-workspace"
-    source.mkdir(mode=0o700)
-    destination = tmp_path / "receiver"
-    destination.mkdir(mode=0o700)
-    probe = create_probe(base_dir=source)
-    assert probe.local_path is not None
-    namespace = source / "probe-lifecheck"
-    namespace.chmod(0o700)
-    probe.local_path.parent.chmod(0o700)
-    probe.local_path.chmod(0o600)
-    secret = source / "unrelated-private-file"
-    secret.write_text("not an artifact")
-    secret.chmod(0o600)
-
-    result = CommandResult(command=[], exit_code=0, stdout="", stderr="", duration_seconds=0)
-    with patch("tests.artifacts.helpers.run_command", return_value=result) as command:
-        upload_probe_rsync(ArtifactsConfig(), probe, source)
-    arguments = command.call_args.args[0]
-    # Exercise the exact upload options with a local receiver, without SSH or live infrastructure.
-    options = arguments[1:arguments.index("-e")]
-    transfer = run_command(["rsync", *options, arguments[-2], str(destination)], cwd=source)
-    assert transfer.exit_code == 0, transfer.stderr
-
-    remote_file = destination / probe.relative_dir / probe.filename
-    assert remote_file.read_text() == probe.content
-    assert remote_file.stat().st_mode & 0o777 == 0o644
-    assert remote_file.parent.stat().st_mode & 0o777 == 0o755
-    assert (destination / "probe-lifecheck").stat().st_mode & 0o777 == 0o755
-    assert source.stat().st_mode & 0o777 == 0o700
-    assert destination.stat().st_mode & 0o777 == 0o700
-    assert namespace.stat().st_mode & 0o777 == 0o700
-    assert probe.local_path.parent.stat().st_mode & 0o777 == 0o700
-    assert probe.local_path.stat().st_mode & 0o777 == 0o600
-    assert secret.stat().st_mode & 0o777 == 0o600
-    assert not (destination / secret.name).exists()
-
-
 def test_fetch_probe_https_immediate_success(tmp_path: Path) -> None:
-    """Test immediate HTTPS fetch returns matching content and calculates latency."""
+    """Test HTTPS fetch returns matching content and calculates latency."""
     config = ArtifactsConfig(host="10.0.1.50", https_port=443)
-    probe = create_probe(base_dir=tmp_path)
+    probe = create_probe()
 
     mock_resp = MagicMock()
     mock_resp.status_code = 200
@@ -237,9 +166,9 @@ def test_fetch_probe_https_immediate_success(tmp_path: Path) -> None:
 
 
 def test_fetch_probe_https_failure_no_retries(tmp_path: Path) -> None:
-    """Test immediate HTTPS fetch failure does not attempt silent retries."""
+    """Test a single HTTPS fetch failure does not attempt silent retries."""
     config = ArtifactsConfig(host="10.0.1.50", https_port=443)
-    probe = create_probe(base_dir=tmp_path)
+    probe = create_probe()
 
     with patch("requests.get", side_effect=requests.ConnectionError("Connection refused")) as mock_get:
         status, body, _, matches = fetch_probe_https(config, probe, log_dir=tmp_path)
@@ -320,109 +249,24 @@ def test_tls_verification_failure(reason: str) -> None:
         )
 
 
-def test_check_restricted_ssh_access_mocked(tmp_path: Path) -> None:
-    """Accept actual rrsync forced-command rejections for shell and exec requests."""
-    with patch("subprocess.run", side_effect=[
-        subprocess.CompletedProcess([], 1, stdout="", stderr="/usr/bin/rrsync error: Not invoked via sshd\n"),
-        subprocess.CompletedProcess([], 1, stdout="", stderr="/usr/bin/rrsync error: SSH_ORIGINAL_COMMAND does not run rsync\n"),
-    ]):
-        res = check_restricted_ssh_access(ArtifactsConfig(), log_dir=tmp_path)
-
-    assert res["shell_rejected"] is True
-    assert res["command_rejected"] is True
+MOUNT = "/var/mnt/artifacts"
 
 
-@pytest.mark.parametrize(
-    ("exit_code", "stderr"),
-    [
-        (0, ""),
-        (255, "ssh: connect to host port 22: Connection refused"),
-        (255, "Permission denied (publickey)."),
-        (1, "not allowed"),
-        (1, "rrsync error: could not chdir to restricted directory"),
-        (255, "rrsync error: Not invoked via sshd\nrrsync error: SSH_ORIGINAL_COMMAND does not run rsync"),
-    ],
-)
-def test_ssh_restrictions_require_specific_rejection(exit_code: int, stderr: str) -> None:
-    """Success, transport/authentication errors and unrelated failures do not prove a restriction."""
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], exit_code, stdout="", stderr=stderr)):
-        res = check_restricted_ssh_access(ArtifactsConfig())
-
-    assert res["shell_rejected"] is False
-    assert res["command_rejected"] is False
+def _findmnt(target: str = MOUNT, fstype: str = "nfs4", options: str = "ro,vers=4.1,_netdev") -> str:
+    """findmnt JSON for a single filesystem."""
+    return json.dumps({"filesystems": [{
+        "target": target, "fstype": fstype, "source": "127.0.0.1:/", "options": options,
+    }]})
 
 
-def test_ssh_restrictions_reject_timeouts() -> None:
-    """A timed-out SSH process provides no evidence of a forced-command restriction."""
-    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 1)):
-        res = check_restricted_ssh_access(ArtifactsConfig())
-
-    assert res["shell_rejected"] is False
-    assert res["command_rejected"] is False
-
-
-def test_ssh_check_requests_a_shell_without_consuming_runner_input() -> None:
-    """Send an SSH shell request without a command or PTY, and close its stdin."""
-    config = ArtifactsConfig()
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="", stderr="")) as run:
-        check_restricted_ssh_access(config)
-
-    shell_call = run.call_args_list[0]
-    shell_cmd = shell_call.args[0]
-    assert shell_cmd[-1] == f"{config.upload_user}@{config.host}"
-    assert "-T" in shell_cmd
-    assert shell_call.kwargs["stdin"] == subprocess.DEVNULL
-
-
-@pytest.mark.parametrize(
-    ("exit_code", "stderr", "rejected"),
-    [
-        (12, "/usr/bin/rrsync error: reading from write-only server is not allowed\n", True),
-        (0, "", False),
-        (23, "rsync: link_stat failed: No such file or directory", False),
-        (255, "Permission denied (publickey).", False),
-        (255, "ssh: connect to host port 22: Connection refused", False),
-        (1, "rrsync error: could not chdir to restricted directory", False),
-    ],
-)
-def test_rsync_write_only_requires_sender_rejection(
-    tmp_path: Path, exit_code: int, stderr: str, rejected: bool,
-) -> None:
-    """Only an explicit write-only rejection proves the upload key cannot download artifacts."""
-    config = ArtifactsConfig()
-    probe = create_probe(base_dir=tmp_path)
-    with patch("subprocess.run", return_value=subprocess.CompletedProcess([], exit_code, stdout="", stderr=stderr)) as run:
-        res = check_rsync_write_only(config, probe, tmp_path, log_dir=tmp_path)
-
-    assert res["download_rejected"] is rejected
-    command = run.call_args.args[0]
-    assert command[-2] == f"{config.upload_user}@{config.host}:{probe.relative_dir}/{probe.filename}"
-    assert run.call_args.kwargs["cwd"] == tmp_path
-    assert res["stderr"] == stderr
-
-
-def test_rsync_write_only_rejects_timeout(tmp_path: Path) -> None:
-    """A timeout must fail the write-only check even if partial stderr contains a rejection."""
-    with patch("subprocess.run", side_effect=subprocess.TimeoutExpired(
-        "rsync", 1, stderr=b"rrsync error: reading from write-only server is not allowed",
-    )):
-        res = check_rsync_write_only(ArtifactsConfig(), create_probe(), tmp_path)
-
-    assert res["download_rejected"] is False
-
-
-def _mount_command_result(command: list[str], descriptor: str) -> subprocess.CompletedProcess[str]:
-    """Model the native-unit image: NFS is mounted but the active fstab has no storage entry."""
+def _mount_command_result(command: list[str], descriptor: str, options: str = "ro,vers=4.1,_netdev") -> subprocess.CompletedProcess[str]:
+    """Model the image: S3 Files mounted read-only by artifacts.service from cloud-init settings."""
     remote = command[-1]
     if "readlink" in remote:
-        stdout = "/var/mnt/s3files\n"
+        stdout = f"{MOUNT}\n"
     elif "findmnt --json" in remote:
-        stdout = json.dumps({"filesystems": [{
-            "target": "/var/mnt/s3files", "fstype": "nfs4", "source": "127.0.0.1:/",
-        }]})
-    elif "findmnt --fstab" in remote:
-        return subprocess.CompletedProcess(command, 1, stdout="", stderr="No storage entry in fstab")
-    elif "systemctl show" in remote and "systemctl cat" in remote:
+        stdout = _findmnt(options=options)
+    elif "systemctl show" in remote and "/etc/sysconfig/artifacts" in remote:
         stdout = descriptor
     else:
         raise AssertionError(f"Unexpected mount inspection: {remote}")
@@ -433,70 +277,71 @@ def _mount_command_result(command: list[str], descriptor: str) -> subprocess.Com
     ("before", "after", "expected"),
     [
         ("", "", True),
-        ("What=fs-0963344dcd0f605ed:/", "What=fs-00000000000000000:/", False),
-        ("Type=s3files", "Type=nfs4", False),
-        ("Where=/var/mnt/s3files", "Where=/var/mnt/other", False),
-        ("mounttargetip=10.31.10.250", "mounttargetip=10.31.10.251", False),
-        ("mounttargetip=10.31.10.250", "mounttargetip=10.31.10.250,mounttargetip=10.31.10.251", False),
-        ("mounttargetip=10.31.10.250", "mounttargetip=10.31.10.251,mounttargetip=10.31.10.250", True),
-        ("_netdev,", "", False),
-        (",nofail", "", False),
+        ("ARTIFACTS_FILESYSTEM_ID=fs-0963344dcd0f605ed", "ARTIFACTS_FILESYSTEM_ID=fs-00000000000000000", False),
+        ("ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250", "ARTIFACTS_MOUNT_TARGET_IP=10.31.10.251", False),
+        ("ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250\n", "", False),
+        ("ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250", "ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250\nARTIFACTS_MOUNT_TARGET_IP=10.31.10.251", False),
+        ("ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250", "ARTIFACTS_MOUNT_TARGET_IP=10.31.10.251\nARTIFACTS_MOUNT_TARGET_IP=10.31.10.250", True),
+        ("ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250", "# ARTIFACTS_MOUNT_TARGET_IP=10.31.10.250", False),
         ("LoadState=loaded", "LoadState=masked", False),
-        ("ActiveState=active", "ActiveState=inactive", False),
+        ("ActiveState=active", "ActiveState=failed", False),
         ("UnitFileState=enabled", "UnitFileState=disabled", False),
         ("UnitFileState=enabled", "UnitFileState=enabled-runtime", False),
-        ("NeedDaemonReload=no", "NeedDaemonReload=yes", False),
-        ("--- unit configuration ---", "missing unit configuration", False),
+        ("--- storage settings ---", "missing storage settings", False),
     ],
 )
-def test_mount_verifies_native_backend(
-    native_mount_descriptor: str, before: str, after: str, expected: bool,
+def test_mount_verifies_storage_backend(
+    storage_service_descriptor: str, before: str, after: str, expected: bool,
 ) -> None:
-    """A healthy native mount needs no fstab/automount; wrong backend or unit state fails."""
+    """A healthy mount comes from an active, enabled artifacts.service with the expected settings."""
     config = ArtifactsConfig(filesystem_id="fs-0963344dcd0f605ed", mount_target_ip="10.31.10.250")
-    descriptor = native_mount_descriptor.replace(before, after) if before else native_mount_descriptor
+    descriptor = storage_service_descriptor.replace(before, after) if before else storage_service_descriptor
     with patch("subprocess.run", side_effect=lambda command, **kwargs: _mount_command_result(command, descriptor)) as run:
         result = check_mount_status(config)
 
     assert result["mount_present"] is True
+    assert result["read_only"] is True
     assert result["expected_backend"] is expected
-    commands = [call.args[0][-1] for call in run.call_args_list]
-    assert all("findmnt --fstab" not in command for command in commands)
-    assert "systemd-escape --path --suffix=mount -- /var/mnt/s3files" in commands[-1]
-    assert "systemctl show" in commands[-1] and "systemctl cat" in commands[-1]
+    backend = run.call_args_list[-1].args[0][-1]
+    assert "artifacts.service" in backend
+    assert "cat /etc/sysconfig/artifacts" in backend
 
 
 @pytest.mark.parametrize(
-    ("override", "expected"),
+    ("options", "read_only"),
     [
-        ("[Mount]\nWhat=fs-00000000000000000:/\n", False),
-        ("[Mount]\nOptions=_netdev,nofail,mounttargetip=10.31.10.251\n", False),
-        ("[Mount]\nWhat=fs-0963344dcd0f605ed:/\n", True),
-        ("[Unit]\nAfter=network-online.target time-sync.target\n", True),
-        ("[Mount\nWhat=fs-0963344dcd0f605ed:/\n", False),
+        ("ro,vers=4.1,_netdev", True),
+        ("ro", True),
+        ("rw,vers=4.1,_netdev", False),
+        ("vers=4.1,errors=remount-ro", False),
+        ("", False),
     ],
 )
-def test_mount_checks_effective_native_drop_ins(native_mount_descriptor: str, override: str, expected: bool) -> None:
-    """Use the effective fragment plus ordered drop-ins, not just the image's original file."""
-    config = ArtifactsConfig(filesystem_id="fs-0963344dcd0f605ed", mount_target_ip="10.31.10.250")
-    descriptor = native_mount_descriptor + "\n# /etc/systemd/system/var-mnt-s3files.mount.d/override.conf\n" + override
-    with patch("subprocess.run", side_effect=lambda command, **kwargs: _mount_command_result(command, descriptor)):
-        result = check_mount_status(config)
+def test_mount_reports_read_only_option(options: str, read_only: bool) -> None:
+    """Only an explicit `ro` mount option counts; a substring such as `remount-ro` does not."""
+    with patch("subprocess.run", side_effect=[
+        subprocess.CompletedProcess([], 0, stdout=f"{MOUNT}\n", stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=_findmnt(options=options), stderr=""),
+    ]):
+        result = check_mount_status(ArtifactsConfig())
 
-    assert result["expected_backend"] is expected
+    assert result["mount_present"] is True
+    assert result["read_only"] is read_only
+    if not read_only:
+        assert "read-write" in result["stderr"]
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
-def test_native_unit_inspection_failure_cannot_pass(native_mount_descriptor: str, timed_out: bool) -> None:
-    """Partial valid unit output cannot hide an SSH error or timeout."""
+def test_backend_inspection_failure_cannot_pass(storage_service_descriptor: str, timed_out: bool) -> None:
+    """Partial valid output cannot hide an SSH error or timeout."""
     config = ArtifactsConfig(filesystem_id="fs-0963344dcd0f605ed", mount_target_ip="10.31.10.250")
     failure = (
-        subprocess.TimeoutExpired("ssh", 1, output=native_mount_descriptor)
-        if timed_out else subprocess.CompletedProcess([], 1, stdout=native_mount_descriptor, stderr="Inspection failed")
+        subprocess.TimeoutExpired("ssh", 1, output=storage_service_descriptor)
+        if timed_out else subprocess.CompletedProcess([], 1, stdout=storage_service_descriptor, stderr="Inspection failed")
     )
     with patch("subprocess.run", side_effect=[
-        _mount_command_result(["readlink"], native_mount_descriptor),
-        _mount_command_result(["findmnt --json"], native_mount_descriptor),
+        _mount_command_result(["readlink"], storage_service_descriptor),
+        _mount_command_result(["findmnt --json"], storage_service_descriptor),
         failure,
     ]):
         result = check_mount_status(config)
@@ -505,58 +350,35 @@ def test_native_unit_inspection_failure_cannot_pass(native_mount_descriptor: str
     assert result["expected_backend"] is False
 
 
-def test_mount_accepts_remote_canonical_path_without_admin_write_access() -> None:
-    """A valid uploader mount is not rejected because /mnt is an alias or admin is read-only."""
-    mount_info = json.dumps({"filesystems": [{"target": "/var/mnt/s3files", "fstype": "nfs4"}]})
+def test_mount_accepts_remote_canonical_path() -> None:
+    """A valid mount is not rejected because the configured path is an alias of /var/mnt."""
     with patch("subprocess.run", side_effect=[
-        subprocess.CompletedProcess([], 0, stdout="/var/mnt/s3files\n", stderr=""),
-        subprocess.CompletedProcess([], 0, stdout=mount_info, stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=f"{MOUNT}\n", stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=_findmnt(), stderr=""),
     ]):
-        result = check_mount_status(ArtifactsConfig())
+        result = check_mount_status(ArtifactsConfig(mount_point="/mnt/artifacts"))
 
     assert result["mount_present"] is True
-    assert result["canonical_mount_point"] == "/var/mnt/s3files"
-    assert "is_writable" not in result
-
-
-def test_check_mount_status_mocked(tmp_path: Path) -> None:
-    """Test S3 Files mount status verification on default /mnt/s3files."""
-    config = ArtifactsConfig(host="10.0.1.50", mount_point="/mnt/s3files")
-
-    mock_findmnt = CommandResult(
-        command=["ssh"],
-        exit_code=0,
-        stdout='{"filesystems": [{"target": "/mnt/s3files", "fstype": "nfs4"}]}',
-        stderr="",
-        duration_seconds=0.1,
-    )
-    resolved = CommandResult(command=["ssh"], exit_code=0, stdout="/mnt/s3files\n", stderr="", duration_seconds=0.1)
-
-    with patch("tests.artifacts.helpers.run_admin_ssh_command", side_effect=[resolved, mock_findmnt]):
-        res = check_mount_status(config, log_dir=tmp_path)
-        assert res["mount_present"] is True
-        assert res["fstype"] == "nfs4"
-        assert res["canonical_mount_point"] == "/mnt/s3files"
-        assert res["mount_point"] == "/mnt/s3files"
+    assert result["mount_point"] == "/mnt/artifacts"
+    assert result["canonical_mount_point"] == MOUNT
 
 
 @pytest.mark.parametrize(
     ("fstype", "target", "expected"),
     [
-        ("nfs", "/mnt/s3files", False),
-        ("nfs4", "/mnt/s3files", True),
-        ("xfs", "/mnt/s3files", False),
-        ("ext4", "/mnt/s3files", False),
-        ("autofs", "/mnt/s3files", False),
-        ("nfs4", "/mnt/another-store", False),
+        ("nfs", MOUNT, False),
+        ("nfs4", MOUNT, True),
+        ("xfs", MOUNT, False),
+        ("ext4", MOUNT, False),
+        ("autofs", MOUNT, False),
+        ("nfs4", "/var/mnt/another-store", False),
     ],
 )
 def test_mount_requires_nfs_at_configured_target(fstype: str, target: str, expected: bool) -> None:
     """Only an NFSv4 filesystem at the resolved mount point is accepted."""
-    mount_info = json.dumps({"filesystems": [{"target": target, "fstype": fstype}]})
     with patch("subprocess.run", side_effect=[
-        subprocess.CompletedProcess([], 0, stdout="/mnt/s3files\n", stderr=""),
-        subprocess.CompletedProcess([], 0, stdout=mount_info, stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=f"{MOUNT}\n", stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=_findmnt(target=target, fstype=fstype), stderr=""),
     ]):
         res = check_mount_status(ArtifactsConfig())
 
@@ -567,7 +389,7 @@ def test_mount_requires_nfs_at_configured_target(fstype: str, target: str, expec
 def test_mount_rejects_invalid_or_missing_filesystem_data(stdout: str) -> None:
     """Malformed or empty findmnt output cannot be accepted as a mount."""
     with patch("subprocess.run", side_effect=[
-        subprocess.CompletedProcess([], 0, stdout="/mnt/s3files\n", stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=f"{MOUNT}\n", stderr=""),
         subprocess.CompletedProcess([], 0, stdout=stdout, stderr=""),
     ]):
         res = check_mount_status(ArtifactsConfig())
@@ -575,34 +397,31 @@ def test_mount_rejects_invalid_or_missing_filesystem_data(stdout: str) -> None:
     assert res["mount_present"] is False
 
 
-def test_mount_inspection_does_not_require_admin_write_access() -> None:
-    """Inspect the mounted directory, but leave write verification to the upload identity."""
-    config = ArtifactsConfig(mount_point="/mnt/artifacts store")
-    mount_info = json.dumps({"filesystems": [{"target": config.mount_point, "fstype": "nfs4"}]})
+def test_mount_inspection_quotes_the_mount_point() -> None:
+    """Inspect the mounted directory before findmnt, with the path quoted for the remote shell."""
+    config = ArtifactsConfig(mount_point="/var/mnt/artifacts store")
     with patch("subprocess.run", side_effect=[
         subprocess.CompletedProcess([], 0, stdout=f"{config.mount_point}\n", stderr=""),
-        subprocess.CompletedProcess([], 0, stdout=mount_info, stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=_findmnt(target=config.mount_point), stderr=""),
     ]) as run:
         res = check_mount_status(config)
 
     assert res["mount_present"] is True
     inspection = run.call_args_list[1].args[0][-1]
-    assert "stat -- '/mnt/artifacts store/.'" in inspection
+    assert "stat -- '/var/mnt/artifacts store/.'" in inspection
     assert inspection.index("stat ") < inspection.index("findmnt ")
-    assert "--mountpoint '/mnt/artifacts store'" in inspection
-    assert all("test -w" not in call.args[0][-1] for call in run.call_args_list)
+    assert "--mountpoint '/var/mnt/artifacts store'" in inspection
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
 def test_mount_rejects_failed_inspection(timed_out: bool) -> None:
     """A failed or timed-out SSH command cannot prove an NFS mount, even with partial JSON."""
-    mount_info = '{"filesystems": [{"target": "/mnt/s3files", "fstype": "nfs4"}]}'
     with patch("subprocess.run") as run:
         failure = (
-            subprocess.TimeoutExpired("ssh", 1, output=mount_info)
-            if timed_out else subprocess.CompletedProcess([], 255, stdout=mount_info, stderr="Connection closed")
+            subprocess.TimeoutExpired("ssh", 1, output=_findmnt())
+            if timed_out else subprocess.CompletedProcess([], 255, stdout=_findmnt(), stderr="Connection closed")
         )
-        run.side_effect = [subprocess.CompletedProcess([], 0, stdout="/mnt/s3files\n", stderr=""), failure]
+        run.side_effect = [subprocess.CompletedProcess([], 0, stdout=f"{MOUNT}\n", stderr=""), failure]
         res = check_mount_status(ArtifactsConfig())
 
     assert res["mount_present"] is False
@@ -619,8 +438,8 @@ def test_get_boot_id_and_reboot_and_wait_mocked(tmp_path: Path) -> None:
         subprocess.CompletedProcess([], 0, stdout=old_boot_id, stderr=""),
         subprocess.CompletedProcess([], 255, stdout="", stderr="Connection refused"),
         subprocess.CompletedProcess([], 0, stdout=new_boot_id, stderr=""),
-        subprocess.CompletedProcess([], 0, stdout="/mnt/s3files\n", stderr=""),
-        subprocess.CompletedProcess([], 0, stdout='{"filesystems": [{"target": "/mnt/s3files", "fstype": "nfs4"}]}', stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=f"{MOUNT}\n", stderr=""),
+        subprocess.CompletedProcess([], 0, stdout=_findmnt(), stderr=""),
     ]), patch("time.sleep"):
         ok, boot_id = reboot_and_wait(config, old_boot_id, log_dir=tmp_path)
 
@@ -628,8 +447,8 @@ def test_get_boot_id_and_reboot_and_wait_mocked(tmp_path: Path) -> None:
     assert boot_id == new_boot_id
 
 
-def test_reboot_recovers_with_native_mount_without_fstab(native_mount_descriptor: str) -> None:
-    """A changed boot ID and healthy enabled native backend complete reboot recovery."""
+def test_reboot_waits_for_storage_service(storage_service_descriptor: str) -> None:
+    """A changed boot ID is not enough until artifacts.service has mounted the expected backend."""
     config = ArtifactsConfig(
         allow_reboot=True, reboot_timeout=60, reboot_poll_interval=1,
         filesystem_id="fs-0963344dcd0f605ed", mount_target_ip="10.31.10.250",
@@ -643,7 +462,7 @@ def test_reboot_recovers_with_native_mount_without_fstab(native_mount_descriptor
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         if "boot_id" in remote:
             return subprocess.CompletedProcess(command, 0, stdout="new-boot\n", stderr="")
-        descriptor = native_mount_descriptor
+        descriptor = storage_service_descriptor
         if "systemctl show" in remote:
             unit_checks += 1
             if unit_checks == 1:
@@ -678,9 +497,9 @@ def test_reboot_propagates_permanent_local_errors() -> None:
             reboot_and_wait(config, "old-boot-id")
 
 
-@pytest.mark.parametrize("fstype", ["xfs", "autofs"])
-def test_reboot_requires_nfs_recovery(fstype: str) -> None:
-    """A changed boot ID alone is insufficient when the backing NFS mount is absent."""
+@pytest.mark.parametrize(("fstype", "options"), [("xfs", "ro"), ("autofs", "ro"), ("nfs4", "rw")])
+def test_reboot_requires_read_only_nfs_recovery(fstype: str, options: str) -> None:
+    """A changed boot ID alone is insufficient without the read-only NFS mount."""
     config = ArtifactsConfig(allow_reboot=True, reboot_timeout=20, reboot_poll_interval=1)
 
     def remote_response(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -689,7 +508,7 @@ def test_reboot_requires_nfs_recovery(fstype: str) -> None:
         elif "readlink" in command[-1]:
             stdout = f"{config.mount_point}\n"
         elif "findmnt" in command[-1]:
-            stdout = json.dumps({"filesystems": [{"target": config.mount_point, "fstype": fstype}]})
+            stdout = _findmnt(target=config.mount_point, fstype=fstype, options=options)
         else:
             stdout = ""
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
@@ -723,22 +542,22 @@ def test_reboot_refused_without_allow_reboot() -> None:
 
 def test_cleanup_probe_confined_path_safety(tmp_path: Path) -> None:
     """Test that cleanup refuses unsafe or traversal paths outside the probe namespace."""
-    config = ArtifactsConfig(probe_namespace="probe-lifecheck")
+    config = ArtifactsConfig(probe_namespace="probe-lifecheck", s3_bucket="artifact-test-bucket")
+    client = MagicMock()
 
     # Unsafe traversal path
     unsafe_probe = ProbePayload(
         probe_id="bad",
         created_at="now",
-        relative_dir="../etc",
+        relative_dir="probe-lifecheck/../etc",
         filename="passwd",
         content="",
         content_sha256="",
     )
-    assert cleanup_probe(config, unsafe_probe, log_dir=tmp_path) is False
+    assert cleanup_probe(config, unsafe_probe, log_dir=tmp_path, client=client) is False
+    client.delete_object.assert_not_called()
 
     # Valid probe path
     valid_probe = create_probe(namespace="probe-lifecheck")
-    with patch("tests.artifacts.helpers.run_admin_ssh_command") as mock_admin:
-        mock_admin.return_value = CommandResult(command=[], exit_code=0, stdout="", stderr="", duration_seconds=0.1)
-        assert cleanup_probe(config, valid_probe, log_dir=tmp_path) is True
-        assert "/mnt/s3files/probe-lifecheck/probe-" in mock_admin.call_args[0][1]
+    assert cleanup_probe(config, valid_probe, log_dir=tmp_path, client=client) is True
+    client.delete_object.assert_called_once_with(Bucket="artifact-test-bucket", Key=valid_probe.key)

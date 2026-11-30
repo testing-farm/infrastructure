@@ -6,6 +6,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOYMENT = ROOT / "terragrunt/environments/production/artifacts-redhat"
+MODULE = ROOT / "terragrunt/modules/artifacts-server"
 
 
 def test_frontend_allows_direct_private_network_access() -> None:
@@ -23,8 +24,31 @@ def test_frontend_allows_direct_private_network_access() -> None:
 
 def test_frontend_instance_remains_private() -> None:
     """The broad IPv4 source rule relies on private routing, not an Internet-facing instance."""
-    source = (DEPLOYMENT / "ec2/terragrunt.hcl").read_text()
-    assert re.search(r"^\s*associate_public_ip_address\s*=\s*false\s*$", source, re.MULTILINE)
+    module = (MODULE / "main.tf").read_text()
+    # A pre-created primary interface never gets a public IP; nothing may request one.
+    assert "associate_public_ip_address" not in module
+    assert "associate_public_ip_address" not in (DEPLOYMENT / "ec2/terragrunt.hcl").read_text()
+    assert not re.search(r'resource\s+"aws_eip"', module)
+
+
+def test_private_ip_survives_instance_replacement() -> None:
+    """The A record points at a persistent interface, not at an address owned by the instance."""
+    module = (MODULE / "main.tf").read_text()
+    interface = re.search(r'resource\s+"aws_network_interface"\s+"artifacts"\s*\{(.*?)\n\}', module, re.DOTALL)
+    assert interface is not None
+    assert re.search(r"prevent_destroy\s*=\s*true", interface.group(1))
+    assert re.search(r"security_groups\s*=\s*var\.vpc_security_group_ids", interface.group(1))
+    assert re.search(r"network_interface_id\s*=\s*aws_network_interface\.artifacts\.id", module)
+    assert re.search(r"delete_on_termination\s*=\s*false", module)
+    assert re.search(
+        r'output\s+"private_ip"\s*\{\s*value\s*=\s*aws_network_interface\.artifacts\.private_ip',
+        (MODULE / "outputs.tf").read_text(),
+    )
+
+
+def test_new_ami_does_not_replace_the_server() -> None:
+    """Image updates run in place with bootc; a new AMI applies only to a recreated instance."""
+    assert re.search(r"^\s*ignore_ami_changes\s*=\s*true\s*$", (MODULE / "main.tf").read_text(), re.MULTILINE)
 
 
 def test_runbook_does_not_require_a_worker_jump() -> None:

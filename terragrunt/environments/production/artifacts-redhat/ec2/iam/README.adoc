@@ -2,14 +2,15 @@
 
 The xref:../../storage/iam/README.adoc[storage bootstrap policies] intentionally do not grant EC2 deployment permissions.
 Install `deployment-compute.json` as an additional customer-managed policy on the same IAM user, `arr-testing-farm.prod.artifacts` in account `727920394381`.
-The xref:../terragrunt.hcl[EC2 leaf] continues using the existing `redhat_us_east_1_storage` profile; its name is an alias, not a permission grant.
+The xref:../terragrunt.hcl[EC2 leaf] uses the same `redhat_us_east_1_artifacts_deploy` profile as the storage leaf; its name is an alias, not a permission grant.
 Do not attach this policy to the runtime client role or its permissions boundary.
 
 == Scope
 
 * Compute discovery is read-only and limited to `us-east-1`; EC2 discovery actions do not support resource-level scoping.
-* Launch requires an account-owned AMI, `c6in.2xlarge`, IMDSv2, the existing client instance profile, the approved subnet, no public IP association, the named administrator key pair, and authorization-tagged security groups in the approved VPC.
-* New instances and encrypted EBS volumes require `StorageBackend=testing-farm-artifacts-redhat` at creation. Tagging permission is restricted to `RunInstances`; it cannot label unrelated existing resources as owned.
+* Launch requires an account-owned AMI, `c6in.2xlarge`, IMDSv2, the existing client instance profile, the approved subnet, the named administrator key pair, and the authorization-tagged primary network interface in that subnet. The interface is created by Terraform before the instance and carries the security groups; a pre-created interface never receives a public IP.
+* The interface is tagged on creation (`ec2:CreateAction` is `CreateNetworkInterface`). The storage bundle's network policy grants creating, modifying and deleting interfaces in the approved subnet.
+* New instances and encrypted EBS volumes require `StorageBackend=testing-farm-artifacts-redhat` at creation. Tagging permission is restricted to `RunInstances` and `CreateNetworkInterface`; it cannot label unrelated existing resources as owned.
 * Instance lifecycle/attribute changes and console-output reads require the ownership tag. EBS resize/attribute operations require the volume's ownership tag. Non-authorization tag updates cannot add, change or remove the ownership tag, including case variants.
 * Instance-profile association is limited to the existing client profile using `ec2:NewInstanceProfile` (the profile being attached, not the instance's current profile). The storage IAM policy's existing `iam:PassRole` grant still permits only the bounded client role for `ec2.amazonaws.com`; this add-on grants no IAM administration.
 
@@ -47,7 +48,7 @@ Run these commands from this directory. For an existing policy, review and insta
 Retain the xref:../../storage/iam/README.adoc[administrator-owned runtime boundary and base policy installation].
 Review all other direct/group grants, boundaries and SCPs: adding this policy does not narrow pre-existing broad grants.
 
-For an existing server, first verify the applied instance, root volume and frontend security group belong to this deployment.
+For an existing server, first verify the applied instance, root volume, primary network interface and frontend security group belong to this deployment.
 An administrator must add `StorageBackend=testing-farm-artifacts-redhat` to those verified resources before the restricted identity plans/applies or reads console output.
 Do not retag unrelated instances, volumes or groups to make authorization pass.
 The storage filesystem/security groups require their own documented adoption and boundary ordering; never enable the client boundary before the filesystem's authorization tag is present.

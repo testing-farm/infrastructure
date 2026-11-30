@@ -28,11 +28,6 @@ variable "subnet_id" {
   type        = string
 }
 
-variable "associate_public_ip_address" {
-  description = "Whether to associate a public IPv4 address with the instance"
-  type        = bool
-}
-
 variable "enable_volume_tags" {
   description = "Whether the EC2 module tags the instance's volumes"
   type        = bool
@@ -44,8 +39,18 @@ variable "iam_instance_profile" {
 }
 
 variable "vpc_security_group_ids" {
-  description = "Frontend and NFS client security groups"
+  description = "Frontend and NFS client security groups, attached to the primary interface"
   type        = list(string)
+}
+
+variable "filesystem_id" {
+  description = "S3 Files filesystem ID mounted by the image's artifacts.service"
+  type        = string
+}
+
+variable "mount_target_ip" {
+  description = "Private IPv4 address of the S3 Files mount target"
+  type        = string
 }
 
 variable "root_block_device" {

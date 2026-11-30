@@ -34,7 +34,7 @@ generate "provider" {
   if_exists = "overwrite_terragrunt"
   contents  = <<EOF
 provider "aws" {
-  profile             = "redhat_us_east_1_storage"
+  profile             = "redhat_us_east_1_artifacts_deploy"
   region              = "us-east-1"
   allowed_account_ids = ["727920394381"]
 
@@ -52,9 +52,11 @@ dependency "storage" {
   config_path = "../storage"
 
   mock_outputs = {
-    subnet_id                = "subnet-mock"
-    instance_profile_name    = "mock-instance-profile"
-    client_security_group_id = "sg-mock-client"
+    subnet_id                 = "subnet-mock"
+    instance_profile_name     = "mock-instance-profile"
+    client_security_group_id  = "sg-mock-client"
+    file_system_id            = "fs-0123456789abcdef0"
+    mount_target_ipv4_address = "10.0.0.2"
   }
 
   mock_outputs_merge_strategy_with_state  = "shallow"
@@ -76,13 +78,15 @@ inputs = {
   name = "testing_farm_production_artifacts_redhat"
 
   # TFT-4795 default-branch releases use CI_COMMIT_SHORT_SHA; MR uploads use a separate suffix.
-  ami_name                    = "artifacts-bootc-x86_64-*"
-  ami_name_regex              = "^artifacts-bootc-x86_64-[0-9a-f]{8}$"
-  instance_type               = "c6in.2xlarge"
-  key_name                    = "tft-redhat-artifacts-admin"
-  subnet_id                   = dependency.storage.outputs.subnet_id
-  associate_public_ip_address = false
-  enable_volume_tags          = false
+  ami_name           = "artifacts-bootc-x86_64-*"
+  ami_name_regex     = "^artifacts-bootc-x86_64-[0-9a-f]{8}$"
+  instance_type      = "c6in.2xlarge"
+  key_name           = "tft-redhat-artifacts-admin"
+  subnet_id          = dependency.storage.outputs.subnet_id
+  enable_volume_tags = false
+
+  filesystem_id   = dependency.storage.outputs.file_system_id
+  mount_target_ip = dependency.storage.outputs.mount_target_ipv4_address
 
   iam_instance_profile = dependency.storage.outputs.instance_profile_name
   vpc_security_group_ids = [

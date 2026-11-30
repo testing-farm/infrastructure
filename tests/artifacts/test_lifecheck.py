@@ -16,16 +16,14 @@ from tests.artifacts.helpers import (
     check_http_redirect,
     check_https_tls,
     check_mount_status,
-    check_restricted_ssh_access,
-    check_rsync_write_only,
     cleanup_probe_on_exit,
     create_probe,
     fetch_probe_https,
     get_boot_id,
     reboot_and_wait,
     resolve_dns,
-    upload_probe_rsync,
-    verify_probe_s3,
+    upload_probe_s3,
+    wait_probe_https,
 )
 
 logger = logging.getLogger(__name__)
@@ -101,67 +99,33 @@ def test_cors_headers(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> 
 
 @pytest.mark.artifacts
 @pytest.mark.live
-def test_restricted_ssh_rejected(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
-    """Verify interactive shells and unauthorized commands are rejected by the restricted SSH user."""
-    res = check_restricted_ssh_access(config=artifacts_config, log_dir=artifact_dir)
-    assert res["shell_rejected"], (
-        f"Shell restriction not verified (exit {res['shell_exit_code']}): {res['shell_stderr']}"
-    )
-    assert res["command_rejected"], (
-        f"Command restriction not verified (exit {res['command_exit_code']}): {res['command_stderr']}"
-    )
-
-
-@pytest.mark.artifacts
-@pytest.mark.live
 def test_mount_status(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
-    """Verify exact canonical NFSv4 mount presence; rsync separately verifies uploader writes."""
+    """Verify the read-only NFSv4 mount and the backend artifacts.service mounted it from."""
     assert artifacts_config.filesystem_id and artifacts_config.mount_target_ip, (
         "Set --artifacts-filesystem-id and --artifacts-mount-target-ip from deployment outputs"
     )
     res = check_mount_status(config=artifacts_config, mount_point=artifacts_config.mount_point, log_dir=artifact_dir)
     assert res["mount_present"], f"S3 Files NFS mount not found at {artifacts_config.mount_point}: {res.get('stderr')}"
-    assert res["expected_backend"], f"Unexpected or nonpersistent storage backend: {res.get('stderr')}"
+    assert res["read_only"], f"Storage must be mounted read-only, got options: {res.get('options')}"
+    assert res["expected_backend"], f"Unexpected or inactive storage backend: {res.get('stderr')}"
 
 
 @pytest.mark.artifacts
 @pytest.mark.live
 def test_probe_upload_and_readback(
     artifacts_config: ArtifactsConfig,
-    probe_workspace: tuple[ProbePayload, Path],
+    probe: ProbePayload,
     artifact_dir: Path,
 ) -> None:
-    """Upload a unique probe via restricted rsync-over-SSH and verify immediate first-attempt HTTPS read-back."""
-    probe, temp_dir = probe_workspace
+    """Upload a unique probe to S3 like a worker and wait until nginx serves its exact bytes."""
     assert artifacts_config.s3_bucket, "Set --artifacts-s3-bucket before the upload lifecheck"
 
     with cleanup_probe_on_exit(artifacts_config, probe, artifact_dir):
-        upload_res = upload_probe_rsync(
-            config=artifacts_config,
-            probe=probe,
-            temp_dir=temp_dir,
-            log_dir=artifact_dir,
-        )
-        assert upload_res.exit_code == 0, f"rsync upload failed (exit {upload_res.exit_code}): {upload_res.stderr}"
+        upload_probe_s3(artifacts_config, probe, artifact_dir)
 
-        # Immediate single-attempt HTTPS retrieval without retry
-        status, body, latency_ms, matches = fetch_probe_https(
-            config=artifacts_config,
-            probe=probe,
-            log_dir=artifact_dir,
-        )
-        logger.info(f"Probe read-back completed in {latency_ms:.2f} ms (status {status})")
-
+        status, body, matches = wait_probe_https(artifacts_config, probe, artifact_dir)
         assert status == 200, f"HTTPS fetch returned status {status}: {body}"
         assert matches, f"Retrieved probe body did not match uploaded payload. Got:\n{body}"
-
-        # The same key must be able to upload but not download the verified probe.
-        restriction = check_rsync_write_only(artifacts_config, probe, temp_dir, artifact_dir)
-        assert restriction["download_rejected"], (
-            f"Write-only rsync restriction not verified (exit {restriction['exit_code']}): "
-            f"{restriction['stderr']}"
-        )
-        assert verify_probe_s3(artifacts_config, probe, artifact_dir), "Probe did not synchronize to the expected S3 bucket"
 
 
 @pytest.mark.artifacts
@@ -169,25 +133,22 @@ def test_probe_upload_and_readback(
 @pytest.mark.reboot
 def test_reboot_and_persistence(
     artifacts_config: ArtifactsConfig,
-    probe_workspace: tuple[ProbePayload, Path],
+    probe: ProbePayload,
     artifact_dir: Path,
 ) -> None:
-    """Opt-in reboot test verifying persistence of pre-reboot probe and post-reboot upload capability."""
+    """Opt-in reboot test verifying the mount recovers and keeps serving old and new uploads."""
     if not artifacts_config.allow_reboot:
         pytest.skip("Reboot validation is opt-in. Pass --artifacts-allow-reboot to execute.")
 
-    probe1, temp_dir = probe_workspace
     assert artifacts_config.s3_bucket, "Set --artifacts-s3-bucket before reboot validation"
     assert artifacts_config.filesystem_id and artifacts_config.mount_target_ip, "Configure expected storage identity"
 
     with ExitStack() as cleanup:
-        cleanup.enter_context(cleanup_probe_on_exit(artifacts_config, probe1, artifact_dir))
-        upload_res = upload_probe_rsync(artifacts_config, probe1, temp_dir, artifact_dir)
-        assert upload_res.exit_code == 0, f"Pre-reboot upload failed: {upload_res.stderr}"
+        cleanup.enter_context(cleanup_probe_on_exit(artifacts_config, probe, artifact_dir))
+        upload_probe_s3(artifacts_config, probe, artifact_dir)
 
-        status, _, _, matches = fetch_probe_https(artifacts_config, probe1, artifact_dir)
+        status, _, matches = wait_probe_https(artifacts_config, probe, artifact_dir)
         assert status == 200 and matches, "Pre-reboot HTTPS fetch failed"
-        assert verify_probe_s3(artifacts_config, probe1, artifact_dir), "Pre-reboot probe is absent from backing S3"
 
         old_boot_id = get_boot_id(artifacts_config, artifact_dir)
         assert old_boot_id, "Failed to retrieve initial kernel boot ID"
@@ -197,16 +158,14 @@ def test_reboot_and_persistence(
         assert reboot_ok, f"Reboot failed or timed out. New boot ID: '{new_boot_id}'"
         assert new_boot_id != old_boot_id, f"Boot ID unchanged after reboot: {new_boot_id}"
 
-        # 4. Verify pre-reboot probe is still accessible over HTTPS after reboot
-        post_status, _, _, post_matches = fetch_probe_https(artifacts_config, probe1, artifact_dir)
+        # The pre-reboot probe is served from the remounted storage.
+        post_status, _, _, post_matches = fetch_probe_https(artifacts_config, probe, artifact_dir)
         assert post_status == 200 and post_matches, "Pre-reboot probe is inaccessible after reboot"
 
-        # 5. Create and upload post-reboot probe to verify new writes succeed
-        probe2 = create_probe(base_dir=temp_dir)
+        # A probe uploaded after the reboot also reaches the remounted storage.
+        probe2 = create_probe()
         cleanup.enter_context(cleanup_probe_on_exit(artifacts_config, probe2, artifact_dir))
-        upload2_res = upload_probe_rsync(artifacts_config, probe2, temp_dir, artifact_dir)
-        assert upload2_res.exit_code == 0, f"Post-reboot upload failed: {upload2_res.stderr}"
+        upload_probe_s3(artifacts_config, probe2, artifact_dir)
 
-        status2, _, _, matches2 = fetch_probe_https(artifacts_config, probe2, artifact_dir)
+        status2, _, matches2 = wait_probe_https(artifacts_config, probe2, artifact_dir)
         assert status2 == 200 and matches2, "Post-reboot probe HTTPS fetch failed"
-        assert verify_probe_s3(artifacts_config, probe2, artifact_dir), "Post-reboot probe is absent from backing S3"

@@ -39,8 +39,13 @@ output "public_ip" {
   value = module.instance.public_ip
 }
 
+# Read from the persistent interface, so it does not change when the instance is replaced.
 output "private_ip" {
-  value = module.instance.private_ip
+  value = aws_network_interface.artifacts.private_ip
+}
+
+output "network_interface_id" {
+  value = aws_network_interface.artifacts.id
 }
 
 output "ipv6_addresses" {
