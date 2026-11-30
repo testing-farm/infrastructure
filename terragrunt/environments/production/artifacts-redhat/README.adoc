@@ -112,8 +112,8 @@ Update a running server in place with `bootc`.
 The private IP, `/etc` (TLS certificate, storage settings) and `/var` all survive the update, so nothing else needs to change.
 Every default-branch pipeline of TFT-4795 pushes `images.paas.redhat.com/testingfarm/artifacts:<CI_COMMIT_SHORT_SHA>`, the same tag as the AMI name suffix.
 
-The server needs a pull secret for `images.paas.redhat.com` in `/etc/ostree/auth.json` (`root:root`, `0600`).
-Install it once over administrator SSH; do not put it into the image or the user data, which any process on the instance can read from IMDS.
+`images.paas.redhat.com/testingfarm/artifacts` allows anonymous pulls, so the server needs no pull secret.
+If the repository ever requires a login, put a pull-only secret in `/etc/ostree/auth.json` (`root:root`, `0600`) over administrator SSH, never in the image or the user data, which any process on the instance can read from IMDS.
 
 [source,bash]
 ----
@@ -128,7 +128,7 @@ To return to the previous image, run `sudo bootc rollback` and reboot.
 
 Replace the instance only to rebuild it, for example after losing the root volume.
 Taint or replace `module.instance.aws_instance.ignore_ami[0]` in the `ec2` unit: Terraform launches the newest release AMI on the same interface, so the private IP stays the same.
-The new root volume starts with a fresh `/etc`, so install the pull secret and the TLS certificate again.
+The new root volume starts with a fresh `/etc`, so install the TLS certificate again.
 
 == Certificate Management & Renewal
 
@@ -212,6 +212,6 @@ Offline helper tests do not prove the image's actual IAM/TLS transport or SELinu
 
 == Recovery & Troubleshooting
 
-* *Instance replacement*: Changing the administrator key pair or the user data can replace or restart the EC2 instance; a new AMI does not. Review the plan and obtain deployment approval before applying. The instance comes back on the same network interface and private IP, and the S3 Files filesystem retains all stored artifacts. Reinstall the pull secret and the TLS certificate afterwards.
+* *Instance replacement*: Changing the administrator key pair or the user data can replace or restart the EC2 instance; a new AMI does not. Review the plan and obtain deployment approval before applying. The instance comes back on the same network interface and private IP, and the S3 Files filesystem retains all stored artifacts. Reinstall the TLS certificate afterwards.
 * *Network interface*: The interface has `prevent_destroy`. Destroying it releases the private IP to the shared subnet, and the A record follows the new address only after the `dns` unit applies.
 * *Storage protection*: Do not destroy the `storage` module while troubleshooting compute. S3 Files synchronizes asynchronously with the backing S3 bucket.
