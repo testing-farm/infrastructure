@@ -84,7 +84,7 @@ def test_resolve_dns_mocked() -> None:
     """Test DNS resolution helper with mocked socket."""
     fake_addrinfo = [(2, 1, 6, "", ("10.0.1.50", 0))]
     with patch("socket.getaddrinfo", return_value=fake_addrinfo):
-        ips = resolve_dns("redhat.artifacts.testing.farm")
+        ips = resolve_dns("artifacts.redhat.testing.farm")
         assert ips == ["10.0.1.50"]
 
 
@@ -92,10 +92,10 @@ def test_check_http_redirect_success() -> None:
     """Test HTTP to HTTPS redirect helper when redirect is valid."""
     mock_resp = MagicMock()
     mock_resp.status_code = 301
-    mock_resp.headers = {"Location": "https://redhat.artifacts.testing.farm/"}
+    mock_resp.headers = {"Location": "https://artifacts.redhat.testing.farm/"}
 
     with patch("requests.get", return_value=mock_resp):
-        res = check_http_redirect("redhat.artifacts.testing.farm", port=80)
+        res = check_http_redirect("artifacts.redhat.testing.farm", port=80)
         assert res["status_code"] == 301
         assert res["is_redirect_to_https"] is True
 
@@ -107,7 +107,7 @@ def test_check_http_redirect_invalid() -> None:
     mock_resp.headers = {}
 
     with patch("requests.get", return_value=mock_resp):
-        res = check_http_redirect("redhat.artifacts.testing.farm", port=80)
+        res = check_http_redirect("artifacts.redhat.testing.farm", port=80)
         assert res["status_code"] == 200
         assert res["is_redirect_to_https"] is False
 
@@ -115,8 +115,8 @@ def test_check_http_redirect_invalid() -> None:
 def test_check_https_tls_mocked() -> None:
     """Test TLS certificate check with mocked socket and SSL context."""
     mock_cert = {
-        "subject": ((("commonName", "redhat.artifacts.testing.farm"),),),
-        "subjectAltName": (("DNS", "redhat.artifacts.testing.farm"),),
+        "subject": ((("commonName", "artifacts.redhat.testing.farm"),),),
+        "subjectAltName": (("DNS", "artifacts.redhat.testing.farm"),),
         "notAfter": "Sep 14 12:00:00 2027 GMT",
     }
     mock_ssock = MagicMock()
@@ -129,9 +129,9 @@ def test_check_https_tls_mocked() -> None:
         mock_ctx_inst.wrap_socket.return_value.__enter__.return_value = mock_ssock
         mock_ssl_ctx.return_value = mock_ctx_inst
 
-        res = check_https_tls("redhat.artifacts.testing.farm", port=443)
+        res = check_https_tls("artifacts.redhat.testing.farm", port=443)
         assert res["tls_valid"] is True
-        assert "redhat.artifacts.testing.farm" in res["subjectAltName"]
+        assert "artifacts.redhat.testing.farm" in res["subjectAltName"]
 
 
 def test_admin_ssh_requires_verified_host_and_selected_identity() -> None:
@@ -141,7 +141,7 @@ def test_admin_ssh_requires_verified_host_and_selected_identity() -> None:
         run_admin_ssh_command(config, "id")
 
     command = run.call_args.args[0]
-    assert "cloud-user@redhat.artifacts.testing.farm" in command
+    assert "cloud-user@artifacts.redhat.testing.farm" in command
     assert "StrictHostKeyChecking=yes" in command
     assert "UserKnownHostsFile=/keys/known_hosts" in command
     assert "IdentitiesOnly=yes" in command
@@ -240,12 +240,12 @@ def test_tls_verification_failure(reason: str) -> None:
     with patch("socket.create_connection") as connection, patch(
         "ssl.create_default_context", return_value=context
     ), patch.object(context, "wrap_socket", side_effect=ssl.SSLCertVerificationError(reason)) as wrap:
-        res = check_https_tls("redhat.artifacts.testing.farm")
+        res = check_https_tls("artifacts.redhat.testing.farm")
         assert res["tls_valid"] is False
         assert reason in res["error"]
         wrap.assert_called_once_with(
             connection.return_value.__enter__.return_value,
-            server_hostname="redhat.artifacts.testing.farm",
+            server_hostname="artifacts.redhat.testing.farm",
         )
 
 

@@ -37,19 +37,6 @@ TAGS_EOF
 EOF
 }
 
-dependency "zone" {
-  config_path = "../zone"
-
-  mock_outputs = {
-    route53_zone_zone_id = {
-      "artifacts.testing.farm" = "Z0123456789ABCDEF"
-    }
-  }
-
-  mock_outputs_merge_strategy_with_state  = "shallow"
-  mock_outputs_allowed_terraform_commands = ["validate", "plan", "init"]
-}
-
 dependency "ec2" {
   config_path = "../ec2"
 
@@ -62,12 +49,13 @@ dependency "ec2" {
 }
 
 inputs = {
-  zone_id   = dependency.zone.outputs.route53_zone_zone_id["artifacts.testing.farm"]
-  zone_name = "artifacts.testing.farm"
+  # The existing `testing.farm` zone, which this repository does not manage.
+  zone_id   = "Z03483601YAB0GHBRWO9"
+  zone_name = "testing.farm"
 
   records_jsonencoded = jsonencode([
     {
-      name = "redhat"
+      name = "artifacts.redhat"
       # NOTE (TFT-4797): Deliberately using an A record to EC2 private_ip instead of CNAME.
       # The artifact server is private-only (accessible via Red Hat / VPN network paths),
       # and VPN/internal clients cannot be assumed to resolve AWS-private hostnames.

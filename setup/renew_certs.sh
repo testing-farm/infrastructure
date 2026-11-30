@@ -13,7 +13,7 @@ set -eo pipefail
 # directory under ansible/secrets/certs. For example:
 #
 #   renew_certs.sh '*.staging.testing-farm.io,staging.testing-farm.io' '*.staging-ci.testing-farm.io'
-#   renew_certs.sh redhat.artifacts.testing.farm
+#   renew_certs.sh artifacts.redhat.testing.farm
 #
 # All certificates of one run must live in Route53 zones of the same AWS account.
 #

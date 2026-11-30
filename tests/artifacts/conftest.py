@@ -28,8 +28,8 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption(
         "--artifacts-host",
         action="store",
-        default=os.environ.get("ARTIFACTS_HOST", "redhat.artifacts.testing.farm"),
-        help="Artifact server hostname or IP address (default: redhat.artifacts.testing.farm)",
+        default=os.environ.get("ARTIFACTS_HOST", "artifacts.redhat.testing.farm"),
+        help="Artifact server hostname or IP address (default: artifacts.redhat.testing.farm)",
     )
     group.addoption(
         "--artifacts-private-ip",

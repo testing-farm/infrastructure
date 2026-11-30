@@ -57,7 +57,7 @@ class ArtifactsConfig:
     :param artifact_dir: Directory where test logs and artifacts are preserved.
     """
 
-    host: str = "redhat.artifacts.testing.farm"
+    host: str = "artifacts.redhat.testing.farm"
     private_ip: Optional[str] = None
     http_port: int = 80
     https_port: int = 443

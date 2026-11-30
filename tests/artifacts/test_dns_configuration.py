@@ -30,8 +30,10 @@ def test_dns_uses_lookup_free_module() -> None:
     source = "\n".join(path.read_text() for path in module.glob("*.tf"))
     assert not re.search(r'^\s*data\s+"aws_route53_zone"', source, re.MULTILINE)
     assert re.search(r'^\s*zone_id\s*=\s*var\.zone_id\s*$', source, re.MULTILINE)
-    assert re.search(r'^\s*zone_name\s*=\s*"artifacts\.testing\.farm"\s*$',
-                     (DNS / "terragrunt.hcl").read_text(), re.MULTILINE)
+    leaf = (DNS / "terragrunt.hcl").read_text()
+    assert re.search(r'^\s*zone_name\s*=\s*"testing\.farm"\s*$', leaf, re.MULTILINE)
+    assert re.search(r'^\s*name\s*=\s*"artifacts\.redhat"\s*$', leaf, re.MULTILINE)
+    assert 'dependency "zone"' not in leaf, "The record lives in the existing testing.farm zone"
 
 
 @pytest.fixture(scope="session")
@@ -76,8 +78,8 @@ provider "aws" {
 ''')
     (tmp_path / "terraform.tfvars.json").write_text(json.dumps({
         "zone_id": zone_id,
-        "zone_name": "artifacts.testing.farm",
-        "records_jsonencoded": json.dumps([{"name": "redhat", "type": "A", "ttl": 60, "records": [private_ip]}]),
+        "zone_name": "testing.farm",
+        "records_jsonencoded": json.dumps([{"name": "artifacts.redhat", "type": "A", "ttl": 60, "records": [private_ip]}]),
     }))
     (tmp_path / "terraform.rc").write_text('disable_checkpoint = true\n')
     environment = {key: value for key, value in os.environ.items() if not key.startswith(("AWS_", "TF_"))}
@@ -104,11 +106,11 @@ provider "aws" {
     assert all(resource["mode"] == "managed" for resource in plan["configuration"]["root_module"]["resources"])
     assert len(plan["resource_changes"]) == 1
     record = plan["resource_changes"][0]
-    assert record["address"] == 'aws_route53_record.this["redhat A"]'
+    assert record["address"] == 'aws_route53_record.this["artifacts.redhat A"]'
     assert record["change"]["actions"] == ["create"]
     values = record["change"]["after"]
     assert values["zone_id"] == zone_id
-    assert values["name"] == "redhat.artifacts.testing.farm"
+    assert values["name"] == "artifacts.redhat.testing.farm"
     assert values["type"] == "A"
     assert values["ttl"] == 60
     assert values["records"] == [private_ip]

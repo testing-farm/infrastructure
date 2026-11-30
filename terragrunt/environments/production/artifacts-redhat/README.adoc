@@ -1,20 +1,19 @@
 = Testing Farm Red Hat Artifact Server (Production)
 
-This directory contains the Terragrunt configuration for deploying the standalone `redhat.artifacts.testing.farm` service in production (TFT-4797 / TFT-4588).
+This directory contains the Terragrunt configuration for deploying the standalone `artifacts.redhat.testing.farm` service in production (TFT-4797 / TFT-4588).
 
 == Architecture & Scope
 
-The service serves artifacts at `https://redhat.artifacts.testing.farm/<REQUEST_ID>/` from a read-only S3 Files mount.
+The service serves artifacts at `https://artifacts.redhat.testing.farm/<REQUEST_ID>/` from a read-only S3 Files mount.
 Red Hat workers upload artifacts to the backing S3 bucket directly; the server accepts no uploads.
-The architecture comprises five distinct Terragrunt units:
+The architecture comprises four Terragrunt units:
 
 1. `storage/`: Dedicated S3 Files storage backend (see `terragrunt/modules/artifacts-storage/README.adoc`).
-2. `zone/`: Public Route53 DNS zone for `artifacts.testing.farm` in the Fedora AWS account for external NS delegation.
-3. `security-group/`: Frontend security group allowing TCP 22/80/443 over the existing Red Hat private network.
-4. `ec2/`: Single on-demand `c6in.2xlarge` EC2 instance running the RHEL 10 bootc artifact-server image with S3 Files NFS client profile, attached to a persistent primary network interface.
-5. `dns/`: Route53 A record pointing `redhat.artifacts.testing.farm` to the private IPv4 address of that interface.
+2. `security-group/`: Frontend security group allowing TCP 22/80/443 over the existing Red Hat private network.
+3. `ec2/`: Single on-demand `c6in.2xlarge` EC2 instance running the RHEL 10 bootc artifact-server image with S3 Files NFS client profile, attached to a persistent primary network interface.
+4. `dns/`: Route53 A record `artifacts.redhat.testing.farm`, in the existing `testing.farm` zone, pointing to the private IPv4 address of that interface.
 
-NOTE: Public DNS delegation publishes zone authority but does *not* make the server Internet-facing. Administrators, artifact readers and workers connect directly over existing Red Hat corporate/VPN routing. No jump host is required; see <<deployment-gates>> for the private-network boundary.
+NOTE: The record lives in the public `testing.farm` zone, but that does *not* make the server Internet-facing. Administrators, artifact readers and workers connect directly over existing Red Hat corporate/VPN routing. No jump host is required; see <<deployment-gates>> for the private-network boundary.
 
 == Workspaces & Accounts
 
@@ -25,11 +24,6 @@ NOTE: Public DNS delegation publishes zone authority but does *not* make the ser
 | `storage`
 | `production-artifacts-redhat-storage`
 | Red Hat (`727920394381`)
-| `us-east-1`
-
-| `zone`
-| `production-artifacts-redhat-zone`
-| Fedora (`125523088429`)
 | `us-east-1`
 
 | `security-group`
@@ -62,35 +56,16 @@ These are separately approved IAM/tagging operations, not actions performed by a
 
 == Dependency Graph & Rollout Sequence
 
-Units are provisioned in four sequential dependency groups:
+Units are provisioned in sequence:
 
 ```text
-       ┌───────────┐         ┌───────────┐
-       │  storage  │         │   zone    │
-       └─────┬─────┘         └─────┬─────┘
-             │                     │
-             ▼                     │
-       ┌───────────┐               │
-       │ sec-group │               │
-       └─────┬─────┘               │
-             │                     │
-             ▼                     │
-       ┌───────────┐               │
-       │    ec2    │               │
-       └─────┬─────┘               │
-             │                     │
-             └──────────┬──────────┘
-                        ▼
-                  ┌───────────┐
-                  │    dns    │
-                  └───────────┘
+storage -> security-group -> ec2 -> dns
 ```
 
-1. *Storage & Zone*: Provision S3 bucket, S3 Files filesystem/mount target, and create the Route53 child zone `artifacts.testing.farm`.
+1. *Storage*: Provision S3 bucket, S3 Files filesystem/mount target.
 2. *Security Group*: Provision TCP 22/80/443 ingress using the existing RH private-network access model described in <<deployment-gates>>. A worker source-SG reference does not grant access to corporate/VPN clients.
 3. *EC2*: Create the primary network interface with both security groups in the storage mount-target subnet, then launch on-demand `c6in.2xlarge` on it with the attached instance profile. The user data carries the storage settings, see <<storage-settings>>.
-4. *DNS*: Provision A record `redhat.artifacts.testing.farm` -> interface `private_ip`.
-5. *Parent Delegation*: Hand off the child zone nameservers (`route53_zone_name_servers["artifacts.testing.farm"]`) to the parent domain owner for public NS delegation.
+4. *DNS*: Provision A record `artifacts.redhat.testing.farm` -> interface `private_ip` in the `testing.farm` zone (`Z03483601YAB0GHBRWO9`). This repository does not manage the zone, so the leaf sets its ID directly.
 
 == DNS Design Rationale (A Record vs CNAME)
 
@@ -157,11 +132,11 @@ The new root volume starts with a fresh `/etc`, so install the pull secret and t
 
 == Certificate Management & Renewal
 
-nginx serves a Let's Encrypt certificate for `redhat.artifacts.testing.farm`.
+nginx serves a Let's Encrypt certificate for `artifacts.redhat.testing.farm`.
 The baked self-signed certificate is a placeholder so nginx can start.
 
-The scheduled `renew/certs/artifacts` CI job runs `setup/renew_certs.sh redhat.artifacts.testing.farm`, which passes the DNS-01 challenge in the `artifacts.testing.farm` Route53 zone and opens an MR with the ansible-vault encrypted `cert.pem.vault` and `privkey.pem.vault` under `ansible/secrets/certs/redhat.artifacts.testing.farm/`.
-The challenge works only after the parent domain delegates the zone, see step 5 of the rollout sequence.
+The scheduled `renew/certs/artifacts` CI job runs `setup/renew_certs.sh artifacts.redhat.testing.farm`, which passes the DNS-01 challenge in the `testing.farm` Route53 zone and opens an MR with the ansible-vault encrypted `cert.pem.vault` and `privkey.pem.vault` under `ansible/secrets/certs/artifacts.redhat.testing.farm/`.
+The vault holds only the leaf certificate, so build the full chain with the Let's Encrypt intermediate before installing it.
 
 After the MR merges, install the certificate over administrator SSH:
 
@@ -191,14 +166,14 @@ Supply these inputs from the deployed outputs and the approved access handoff (n
 
 The pytest lifecheck CLI exposes corresponding `--artifacts-*` options. `ARTIFACTS_S3_SYNC_TIMEOUT` bounds how long the lifecheck waits for an uploaded probe to appear on the mount (default 300 seconds).
 
-Maintainer targets require `IS_MAINTAINER=1`. The whole-stack plan also supports the first deployment: DNS uses the supplied zone ID and configured domain directly, without looking up a mock zone in AWS. During apply, Terragrunt deploys the zone and EC2 dependencies before DNS and requires their real outputs; no separate zone bootstrap apply is needed.
+Maintainer targets require `IS_MAINTAINER=1`. The whole-stack plan also supports the first deployment: DNS uses the configured zone ID and domain directly, without looking up the zone in AWS. During apply, Terragrunt deploys the EC2 dependency before DNS and requires its real outputs.
 
 [source,bash]
 ----
 # 1. Run offline unit tests for helpers and DNS configuration
 make IS_MAINTAINER=1 test/artifacts/helpers
 
-# 2. Plan the whole Terragrunt stack, including zone and DNS
+# 2. Plan the whole Terragrunt stack, including DNS
 make IS_MAINTAINER=1 production/plan/artifacts-redhat
 
 # 3. Only after reviewing and approving that plan, deploy the stack
@@ -213,7 +188,7 @@ make IS_MAINTAINER=1 test/artifacts/lifecheck/reboot
 
 The live lifecheck tests:
 
-* DNS resolution of `redhat.artifacts.testing.farm` to private IP.
+* DNS resolution of `artifacts.redhat.testing.farm` to private IP.
 * HTTP port 80 -> HTTPS port 443 redirection.
 * TLS certificate chain validity and hostname verification using the standard TLS context. Negotiated TLS version and cipher are returned as diagnostics, not checked against a separate cipher policy.
 * Nginx autoindex directory listing.
