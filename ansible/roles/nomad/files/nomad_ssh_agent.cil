@@ -25,6 +25,12 @@
     (typeattributeset domain (process))
     (roletype unconfined_r process)
 
+    ; TODO: remove once the AVC log of the initial deployment is clean
+    ; (ausearch -m AVC -c ssh-agent). Only the agent's own accesses are
+    ; permissive, the client side checks below (tf_worker.process,
+    ; unconfined_t connecting to the socket) stay enforced.
+    (typepermissive process)
+
     ; the agent socket, /run/user/<uid>/ssh-agent/agent.sock
     (type sock_file)
     (typeattributeset file_type (sock_file))
@@ -35,10 +41,12 @@
     (allow unconfined_t process (process (transition siginh rlimitinh sigchld sigkill signal signull sigstop)))
     (allow process unconfined_t (process (sigchld)))
     (allow process ssh_agent_exec_t (file (entrypoint execute open read getattr map ioctl lock)))
+    ; stdout/stderr inherited from systemd --user, the journal stream socket
+    (allow process unconfined_t (unix_stream_socket (getattr read write append ioctl)))
 
     ; the socket directory is created by systemd, /run/user/<uid> is user_tmp_t
     (typetransition process user_tmp_t sock_file sock_file)
-    (allow process user_tmp_t (dir (open search getattr add_name write)))
+    (allow process user_tmp_t (dir (open search getattr add_name remove_name write)))
     (allow process sock_file (sock_file (create getattr setattr unlink write)))
 
     ; serving the clients over the socket

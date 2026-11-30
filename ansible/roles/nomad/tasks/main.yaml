@@ -323,7 +323,7 @@
 
     # The ssh-agent holds the Artemis guest key for the worker containers: they
     # talk to it over the socket (see the tf-* nomad jobs) and never see the key
-    # file itself, so a compromised worker container cannot leak the key. The
+    # file itself, so a user controlled ansible-playbook cannot leak the key. The
     # agent is confined to its own SELinux domain, see nomad_ssh_agent.cil.
     #
     # TODO: gluetool-modules must pass the agent socket to tmt
