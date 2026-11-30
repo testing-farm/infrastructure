@@ -14,7 +14,7 @@ from tests.artifacts.helpers import (
     check_cors_headers,
     check_http_redirect,
     check_https_tls,
-    check_listing_refused,
+    check_listing,
     check_mount_status,
     cleanup_probe_on_exit,
     create_probe,
@@ -82,11 +82,13 @@ def test_https_tls(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> Non
 
 @pytest.mark.artifacts
 @pytest.mark.live
-@pytest.mark.parametrize("path", ["/", "/?list=true"])
-def test_directory_listing_refused(artifacts_config: ArtifactsConfig, artifact_dir: Path, path: str) -> None:
-    """Verify nginx refuses directory listings, including the old `?list=true` switch."""
-    res = check_listing_refused(config=artifacts_config, path=path)
-    assert res["listing_refused"], f"Listing {path} returned status {res['status_code']}, expected 403"
+def test_directory_listed_only_on_request(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
+    """Verify the root is listed with `?list=true` and refused without it."""
+    res = check_listing(config=artifacts_config, path="/?list=true")
+    assert res["listing"], f"Listing /?list=true returned status {res['status_code']}, expected a directory listing"
+
+    res = check_listing(config=artifacts_config, path="/")
+    assert res["status_code"] == 403 and not res["listing"], f"/ returned status {res['status_code']}, expected 403"
 
 
 @pytest.mark.artifacts

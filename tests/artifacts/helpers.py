@@ -495,34 +495,34 @@ def wait_probe_https(
     return last
 
 
-def check_listing_refused(
+def check_listing(
     config: ArtifactsConfig,
     path: str = "/",
 ) -> dict[str, Any]:
-    """Verify nginx refuses to list a directory.
+    """Request a directory and report whether nginx answered with a listing.
 
-    Listing a directory on the S3 Files mount imports the metadata of every entry in it,
-    so a directory without an index.html must answer 403 instead of an autoindex page.
+    A directory without an index.html is listed only on `?list=true` and answers 403
+    otherwise: listing a directory on the S3 Files mount imports the metadata of every
+    entry in it.
 
     :param config: ArtifactsConfig instance.
-    :param path: Path of a directory without an index.html.
-    :returns: Dictionary with status_code, listing_refused, and headers.
+    :param path: Path of a directory, with the query string if any.
+    :returns: Dictionary with status_code, listing, and headers.
     """
     url = f"https://{config.host}:{config.https_port}{path}"
     verify: Any = config.ca_cert_path if config.ca_cert_path else True
 
     try:
         response = requests.get(url, timeout=config.request_timeout, verify=verify)
-        refused = response.status_code == 403 and "<title>Index of" not in response.text
         return {
             "status_code": response.status_code,
-            "listing_refused": refused,
+            "listing": response.status_code == 200 and "<title>Index of" in response.text,
             "headers": dict(response.headers),
         }
     except requests.RequestException as exc:
         return {
             "status_code": -1,
-            "listing_refused": False,
+            "listing": False,
             "error": str(exc),
         }
 

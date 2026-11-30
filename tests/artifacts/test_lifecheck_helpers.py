@@ -18,7 +18,7 @@ from tests.artifacts.helpers import (
     CommandResult,
     ProbePayload,
     check_cors_headers,
-    check_listing_refused,
+    check_listing,
     check_http_redirect,
     check_https_tls,
     check_mount_status,
@@ -179,31 +179,31 @@ def test_fetch_probe_https_failure_no_retries(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "body", "refused"),
+    ("status", "body", "listing"),
     [
-        (403, "<html><head><title>403 Forbidden</title></head></html>", True),
-        (200, "<html><title>Index of /</title><pre><a href='../'>../</a></pre></html>", False),
-        (403, "<html><title>Index of /</title></html>", False),
-        (200, "<html><title>Home</title></html>", False),
-        (404, "<html><title>404 Not Found</title></html>", False),
+        (200, "<html><title>Index of /</title><pre><a href='../'>../</a></pre></html>", True),
+        (200, "<html><title>Home</title><a href='/help'>Help</a></html>", False),
+        (403, "<html><head><title>403 Forbidden</title></head></html>", False),
+        (503, "<html><title>Index of /</title></html>", False),
     ],
 )
-def test_check_listing_refused(status: int, body: str, refused: bool) -> None:
-    """Only a 403 without an autoindex page passes; a listing or a missing directory does not."""
+def test_check_listing(status: int, body: str, listing: bool) -> None:
+    """Only a successful nginx directory listing counts, not an arbitrary HTML page or an error."""
     config = ArtifactsConfig(host="10.0.1.50")
     mock_resp = MagicMock(status_code=status, text=body, headers={"Content-Type": "text/html"})
 
-    with patch("requests.get", return_value=mock_resp):
-        res = check_listing_refused(config, path="/")
+    with patch("requests.get", return_value=mock_resp) as get:
+        res = check_listing(config, path="/?list=true")
         assert res["status_code"] == status
-        assert res["listing_refused"] is refused
+        assert res["listing"] is listing
+    assert get.call_args.args[0] == "https://10.0.1.50:443/?list=true"
 
 
-def test_check_listing_refused_transport_error() -> None:
-    """A server that cannot be reached does not count as refusing listings."""
+def test_check_listing_transport_error() -> None:
+    """A server that cannot be reached reports no listing and the error."""
     with patch("requests.get", side_effect=requests.ConnectionError("Connection refused")):
-        res = check_listing_refused(ArtifactsConfig(host="10.0.1.50"), path="/")
-    assert res == {"status_code": -1, "listing_refused": False, "error": "Connection refused"}
+        res = check_listing(ArtifactsConfig(host="10.0.1.50"), path="/")
+    assert res == {"status_code": -1, "listing": False, "error": "Connection refused"}
 
 
 @pytest.mark.parametrize(
