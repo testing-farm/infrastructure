@@ -66,15 +66,3 @@ module "instance" {
   root_block_device    = var.root_block_device
   metadata_options     = var.metadata_options
 }
-
-# Preserve an existing instance's state address when introducing the AMI lookup wrapper.
-moved {
-  from = aws_instance.this
-  to   = module.instance.aws_instance.this
-}
-
-# `ignore_ami_changes` switches the module to its `ignore_ami` instance resource.
-moved {
-  from = module.instance.aws_instance.this
-  to   = module.instance.aws_instance.ignore_ami
-}
