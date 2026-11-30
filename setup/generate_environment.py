@@ -130,17 +130,12 @@ def main() -> None:
 
     decrypted_data = vault.decrypt(ssh_key_encrypted)
 
-    # Decrypted key must exist in both locations: the original citool-config directory
-    # (used by the local directory workflow) and .generated/ (used by the config image workflow).
-    for decrypted_path in (
-        f'{worker_artemis_ssh_key}.decrypted',
-        os.path.join(citool_config_secrets_dirpath, 'id_rsa_artemis.decrypted'),
-    ):
-        print(f'Writing "{decrypted_path}"')
-        with open(decrypted_path, 'wb') as f:
-            f.write(decrypted_data)
-        print(f'Setting permissions of "{decrypted_path}" to 600')
-        os.chmod(decrypted_path, stat.S_IRUSR | stat.S_IWUSR)
+    decrypted_path = os.path.join(citool_config_secrets_dirpath, 'id_rsa_artemis.decrypted')
+    print(f'Writing "{decrypted_path}"')
+    with open(decrypted_path, 'wb') as f:
+        f.write(decrypted_data)
+    print(f'Setting permissions of "{decrypted_path}" to 600')
+    os.chmod(decrypted_path, stat.S_IRUSR | stat.S_IWUSR)
 
     # Generate config files for CONFIG-SECRETS mount
     secrets_config_dir = os.path.join(citool_config_secrets_dirpath, 'config')
