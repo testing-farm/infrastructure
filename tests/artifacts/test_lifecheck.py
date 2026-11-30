@@ -16,9 +16,11 @@ from tests.artifacts.helpers import (
     check_https_tls,
     check_listing,
     check_mount_status,
+    check_page,
     cleanup_probe_on_exit,
     create_probe,
     fetch_probe_https,
+    find_queued_request,
     get_boot_id,
     reboot_and_wait,
     resolve_dns,
@@ -27,6 +29,10 @@ from tests.artifacts.helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Title of both a request's results viewer (`index.html`) and the pending page.
+RESULT_TITLE = "<title>Testing Farm Result</title>"
+UNKNOWN_REQUEST = "00000000-0000-0000-0000-000000000000"
 
 
 @pytest.fixture(autouse=True)
@@ -84,9 +90,72 @@ def test_https_tls(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> Non
 @pytest.mark.live
 @pytest.mark.parametrize("path", ["/", "/?list=true"])
 def test_top_not_listed(artifacts_config: ArtifactsConfig, artifact_dir: Path, path: str) -> None:
-    """Verify the top is never listed; only a request root, `/<request-id>/`, is."""
+    """Verify the top is never listed, with or without `?list=true`: it would import all of `archive/`."""
     res = check_listing(config=artifacts_config, path=path)
     assert res["status_code"] == 403 and not res["listing"], f"{path} returned status {res['status_code']}, expected 403"
+
+
+@pytest.mark.artifacts
+@pytest.mark.live
+def test_s3_subdirectory_listed(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
+    """Verify a directory inside a request on S3 Files lists, like on the old server."""
+    path = f"/{artifacts_config.s3_subdir}/"
+    res = check_listing(config=artifacts_config, path=path)
+    assert res["listing"], f"{path} returned status {res['status_code']}, expected a listing"
+
+
+@pytest.mark.artifacts
+@pytest.mark.live
+def test_legacy_request_served(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
+    """Verify a request missing from S3 Files is served from the legacy NetApp, listings included."""
+    root = f"/{artifacts_config.legacy_request}/"
+    res = check_page(config=artifacts_config, path=root, marker=RESULT_TITLE)
+    assert res["status_code"] == 200 and res["has_marker"], f"{root} returned status {res['status_code']}"
+
+    for path in (f"{root}?list=true", f"{root}{artifacts_config.legacy_subdir}/"):
+        res = check_listing(config=artifacts_config, path=path)
+        assert res["listing"], f"{path} returned status {res['status_code']}, expected a listing"
+
+
+@pytest.mark.artifacts
+@pytest.mark.live
+def test_pending_page(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
+    """Verify a request the API knows but no storage holds yet gets the pending page with 404."""
+    request_id = find_queued_request(artifacts_config)
+    if request_id is None:
+        pytest.skip(f"{artifacts_config.api_url} reports no queued request")
+
+    path = f"/{request_id}/"
+    res = check_page(config=artifacts_config, path=path, marker=RESULT_TITLE)
+    assert res["status_code"] == 404 and res["has_marker"], (
+        f"{path} returned status {res['status_code']}, expected 404 with the pending page"
+    )
+
+
+@pytest.mark.artifacts
+@pytest.mark.live
+def test_unknown_request_not_found(artifacts_config: ArtifactsConfig, artifact_dir: Path) -> None:
+    """Verify a request the API does not know gets a plain 404, not the pending page."""
+    path = f"/{UNKNOWN_REQUEST}/"
+    res = check_page(config=artifacts_config, path=path, marker=RESULT_TITLE)
+    assert res["status_code"] == 404 and not res["has_marker"], f"{path} returned status {res['status_code']}"
+
+
+@pytest.mark.artifacts
+@pytest.mark.live
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/testing-farm/{legacy_request}/",
+        "/archive/{legacy_request}/",
+        "/_artifacts_request_pending.html",
+    ],
+)
+def test_internal_paths_hidden(artifacts_config: ArtifactsConfig, artifact_dir: Path, path: str) -> None:
+    """Verify the internal NetApp location, the bucket prefix and the pending page are not reachable directly."""
+    path = path.format(legacy_request=artifacts_config.legacy_request)
+    res = check_page(config=artifacts_config, path=path, marker=RESULT_TITLE)
+    assert res["status_code"] == 404, f"{path} returned status {res['status_code']}, expected 404"
 
 
 @pytest.mark.artifacts

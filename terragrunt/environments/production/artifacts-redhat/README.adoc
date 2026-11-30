@@ -84,7 +84,7 @@ The module outputs `private_ip` from the interface, not from the instance.
 [[deployment-gates]]
 == Runtime Inputs & Prerequisites
 
-WARNING: Keep the EC2 instance private. The pre-created primary interface never gets a public IP; do not add an Elastic IP or a second, public interface. Frontend ingress allows only TCP 22/80/443 from `0.0.0.0/0`, matching the existing RH model for routed private-network access, not the workers' all-port rule. This admits any IPv4 source with a route to the instance; privacy relies on the existing network boundary, not a CIDR allowlist. Review this policy before introducing public IPs, load balancers or new network paths. NFS remains isolated to the dedicated client security group on TCP 2049, and S3 public-access blocking is unchanged.
+WARNING: Keep the EC2 instance private. The pre-created primary interface never gets a public IP; do not add an Elastic IP or a second, public interface. Frontend ingress allows only TCP 22/80/443 from `0.0.0.0/0`, matching the existing RH model for routed private-network access, not the workers' all-port rule. This admits any IPv4 source with a route to the instance; privacy relies on the existing network boundary, not a CIDR allowlist. Review this policy before introducing public IPs, load balancers or new network paths. NFS to S3 Files remains isolated to the dedicated client security group on TCP 2049; the frontend security group allows NFS egress only to the legacy NetApp, see <<legacy-netapp>>. S3 public-access blocking is unchanged.
 
 Before provisioning the EC2 unit:
 
@@ -104,6 +104,17 @@ If the mount target is ever recreated, apply the `ec2` unit to update the user d
 
 The client role grants `s3files:ClientMount` only.
 Nothing on the server writes to the storage, so the mounted root needs no ownership setup.
+
+[[legacy-netapp]]
+== Legacy NetApp
+
+Requests archived before the move live on the old server's NetApp export `ntap-rdu2-c01-eng01-nfs01b.storage.rdu2.redhat.com:/engineering_ci_pipeline_rhel8_nfs`.
+The image mounts it read-only at `/var/mnt/legacy` and nginx falls back to it when S3 Files has no `archive/<REQUEST_ID>`.
+A request that neither storage holds but the Testing Farm API knows gets the pending page with status 404; anything else gets a plain 404.
+
+Export rule UR0325969 admits the server's private IP `10.31.11.198`.
+The mount uses NFSv3 with `nolock` and `mountproto=tcp`, so it needs only TCP 111 (rpcbind), 635 (mountd) and 2049 (NFS) to `10.11.141.112/32`, which the frontend security group allows in `egress_with_cidr_blocks`.
+A new NetApp IP needs a security group change; a new server IP needs a new export rule. The persistent interface (<<stable-ip>>) keeps the server IP across instance replacement.
 
 [[updating]]
 == Updating the Server
@@ -201,7 +212,9 @@ The live lifecheck tests:
 * DNS resolution of `artifacts.redhat.testing.farm` to private IP.
 * HTTP port 80 -> HTTPS port 443 redirection.
 * TLS certificate chain validity and hostname verification using the standard TLS context. Negotiated TLS version and cipher are returned as diagnostics, not checked against a separate cipher policy.
-* Nginx answers 403 for `/` and `/?list=true`. It lists only a request root, `/<request-id>/`, because listing a directory on the mount makes S3 Files import the metadata of every entry in it.
+* Nginx answers 403 for `/` and `/?list=true`: listing a directory on the mount makes S3 Files import the metadata of every entry in it, and the top holds every request. Every directory inside a request lists, like on the old server.
+* A request found only on the legacy NetApp serves its results viewer, lists with `?list=true` and lists its subdirectories.
+* A queued request gets the pending page with status 404 (skipped when the API has no queued request); an unknown request gets a plain 404. `/testing-farm/...`, `/archive/...` and the pending page itself answer 404.
 * An NFSv4 mount with the `ro` option at the remotely resolved `/var/mnt/artifacts`, the installed S3 Files helper, a loaded, active and enabled `artifacts.service`, and `/etc/sysconfig/artifacts` naming the expected filesystem ID and mount-target IP. A runtime SOURCE of `127.0.0.1` is legitimate for the TLS proxy, so the check validates the configured backend instead of the source.
 * A probe uploaded to S3 that nginx serves with its exact bytes. Only `404 Not Found` is retried, until `ARTIFACTS_S3_SYNC_TIMEOUT`; authorization failures and wrong content fail immediately. A cross-origin GET of the probe then returns the expected CORS header, matching the results viewer's request path.
 * (Opt-in) Reboot verification, waiting for a changed boot ID and the read-only NFS mount before checking that the pre-reboot probe is still served and a new upload appears. Unexpected local errors fail immediately rather than being retried as server downtime.

@@ -68,8 +68,21 @@ inputs = {
   ingress_cidr_blocks = ["0.0.0.0/0"]
   ingress_rules       = ["ssh-tcp", "http-80-tcp", "https-443-tcp"]
 
-  # Explicitly allow required outbound services for AWS API, package/image updates, DNS, and NTP
-  # (NFS egress to mount target is managed separately by storage client SG)
+  # Explicitly allow required outbound services for AWS API, package/image updates, DNS, and NTP.
+  # NFS egress to the S3 Files mount target lives in the storage client SG, NFS egress to the
+  # legacy NetApp below.
   egress_rules       = ["https-443-tcp", "http-80-tcp", "dns-udp", "dns-tcp", "ntp-udp"]
   egress_cidr_blocks = ["0.0.0.0/0"]
+
+  # Legacy NetApp export ntap-rdu2-c01-eng01-nfs01b.storage.rdu2.redhat.com:/engineering_ci_pipeline_rhel8_nfs
+  # (export rule UR0325969 for 10.31.11.198). NFSv3 with nolock and mountproto=tcp needs only these ports.
+  egress_with_cidr_blocks = [
+    for port, name in { 111 = "rpcbind", 635 = "mountd", 2049 = "nfs" } : {
+      from_port             = port
+      to_port               = port
+      protocol              = "tcp"
+      cidr_blocks           = "10.11.141.112/32"
+      description           = "Legacy NetApp ${name}"
+    }
+  ]
 }

@@ -95,6 +95,18 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ("aws-profile", "ARTIFACTS_AWS_PROFILE", "AWS profile allowed to put and delete probe objects"),
     ):
         group.addoption(f"--artifacts-{option}", action="store", default=os.environ.get(environment), help=description)
+    for option, environment, default, description in (
+        ("s3-subdir", "ARTIFACTS_S3_SUBDIR", ArtifactsConfig.s3_subdir, "Directory inside a request on S3 Files"),
+        ("legacy-request", "ARTIFACTS_LEGACY_REQUEST", ArtifactsConfig.legacy_request, "Request only on the NetApp"),
+        ("legacy-subdir", "ARTIFACTS_LEGACY_SUBDIR", ArtifactsConfig.legacy_subdir, "Directory inside that request"),
+        ("api-url", "ARTIFACTS_API_URL", ArtifactsConfig.api_url, "Testing Farm API asked for missing requests"),
+    ):
+        group.addoption(
+            f"--artifacts-{option}",
+            action="store",
+            default=os.environ.get(environment, default),
+            help=f"{description} (default: {default})",
+        )
     group.addoption(
         "--artifacts-s3-sync-timeout",
         action="store",
@@ -136,6 +148,10 @@ def artifacts_config(request: pytest.FixtureRequest) -> ArtifactsConfig:
         mount_point=request.config.getoption("--artifacts-mount-point"),
         filesystem_id=request.config.getoption("--artifacts-filesystem-id"),
         mount_target_ip=request.config.getoption("--artifacts-mount-target-ip"),
+        s3_subdir=request.config.getoption("--artifacts-s3-subdir"),
+        legacy_request=request.config.getoption("--artifacts-legacy-request"),
+        legacy_subdir=request.config.getoption("--artifacts-legacy-subdir"),
+        api_url=request.config.getoption("--artifacts-api-url"),
         s3_bucket=request.config.getoption("--artifacts-s3-bucket"),
         aws_profile=request.config.getoption("--artifacts-aws-profile"),
         s3_sync_timeout=request.config.getoption("--artifacts-s3-sync-timeout"),

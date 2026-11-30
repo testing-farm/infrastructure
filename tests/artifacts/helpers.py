@@ -47,6 +47,10 @@ class ArtifactsConfig:
     :param s3_sync_timeout: Maximum wait for an uploaded object to reach the mounted filesystem.
     :param filesystem_id: Expected S3 Files filesystem from deployment outputs.
     :param mount_target_ip: Expected mount-target IP from deployment outputs.
+    :param s3_subdir: Directory inside a request served from S3 Files, `<request-id>/<dir>`.
+    :param legacy_request: Request served only from the legacy NetApp.
+    :param legacy_subdir: Directory inside ``legacy_request``.
+    :param api_url: Testing Farm API the server asks whether a missing request exists.
     :param probe_namespace: Directory prefix under artifacts root for probe testing.
     :param request_timeout: Timeout in seconds for HTTP/HTTPS requests.
     :param ssh_timeout: Timeout in seconds for SSH commands.
@@ -74,6 +78,10 @@ class ArtifactsConfig:
     mount_point: str = "/var/mnt/artifacts"
     filesystem_id: Optional[str] = None
     mount_target_ip: Optional[str] = None
+    s3_subdir: str = "3a6f09cb-da44-4756-b746-191722aee97d/work-rhel-10e76frc0c"
+    legacy_request: str = "a4d5f0d5-6162-4936-a5d0-8a1b26d335a8"
+    legacy_subdir: str = "work-sanity01_fprn_"
+    api_url: str = "https://api.testing-farm.io"
     s3_bucket: Optional[str] = None
     aws_profile: Optional[str] = None
     s3_sync_timeout: int = 300
@@ -525,6 +533,50 @@ def check_listing(
             "listing": False,
             "error": str(exc),
         }
+
+
+def check_page(
+    config: ArtifactsConfig,
+    path: str,
+    marker: str,
+) -> dict[str, Any]:
+    """Request a path and report its status and whether the body contains a marker.
+
+    :param config: ArtifactsConfig instance.
+    :param path: Path to request, with the query string if any.
+    :param marker: Text to look for in the body.
+    :returns: Dictionary with status_code, has_marker, and headers.
+    """
+    url = f"https://{config.host}:{config.https_port}{path}"
+    verify: Any = config.ca_cert_path if config.ca_cert_path else True
+
+    try:
+        response = requests.get(url, timeout=config.request_timeout, verify=verify, allow_redirects=False)
+        return {
+            "status_code": response.status_code,
+            "has_marker": marker in response.text,
+            "headers": dict(response.headers),
+        }
+    except requests.RequestException as exc:
+        return {
+            "status_code": -1,
+            "has_marker": False,
+            "error": str(exc),
+        }
+
+
+def find_queued_request(config: ArtifactsConfig) -> Optional[str]:
+    """Return the ID of a request the Testing Farm API reports as queued.
+
+    :param config: ArtifactsConfig instance.
+    :returns: Request ID, or None when nothing is queued.
+    """
+    response = requests.get(
+        f"{config.api_url}/v0.1/requests", params={"state": "queued"}, timeout=config.request_timeout
+    )
+    response.raise_for_status()
+    requests_queued = response.json()
+    return requests_queued[0]["id"] if requests_queued else None
 
 
 def check_cors_headers(

@@ -51,6 +51,18 @@ def test_new_ami_does_not_replace_the_server() -> None:
     assert re.search(r"^\s*ignore_ami_changes\s*=\s*true\s*$", (MODULE / "main.tf").read_text(), re.MULTILINE)
 
 
+def test_legacy_netapp_egress_is_minimal() -> None:
+    """Only rpcbind, mountd and NFS reach the legacy NetApp, and no other host gets its own egress."""
+    source = (DEPLOYMENT / "security-group/terragrunt.hcl").read_text()
+    rules = re.search(r"^\s*egress_with_cidr_blocks\s*=\s*\[(.*?)\n\s*\]", source, re.MULTILINE | re.DOTALL)
+    assert rules is not None, "Allow NFS egress to the legacy NetApp"
+    ports = re.search(r"for\s+port\s*,\s*name\s+in\s*\{([^}]*)\}", rules.group(1))
+    assert ports is not None
+    assert {int(port) for port in re.findall(r"(\d+)\s*=", ports.group(1))} == {111, 635, 2049}
+    assert re.search(r'protocol\s*=\s*"tcp"', rules.group(1))
+    assert re.findall(r'"(\d+\.\d+\.\d+\.\d+/32)"', source) == ["10.11.141.112/32"]
+
+
 def test_runbook_does_not_require_a_worker_jump() -> None:
     """The runbook describes the intended direct access, not an administrative workaround."""
     source = (DEPLOYMENT / "README.adoc").read_text()
