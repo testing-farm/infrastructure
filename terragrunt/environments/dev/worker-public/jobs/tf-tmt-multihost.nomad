@@ -94,7 +94,8 @@ job "tf-tmt-multihost" {
         CONTAINER_HOST = "unix:///run/podman/podman.sock"
         ARTIFACTS_DIR  = "/var/ARTIFACTS"
         # The nomad user ssh-agent holds the Artemis guest key, see the nomad role
-        SSH_AUTH_SOCK  = "/run/ssh-agent/agent.sock"
+        # It is, however, disabled for now until more review is completed.
+        #SSH_AUTH_SOCK  = "/run/ssh-agent/agent.sock"
         API_URL        = "http://{{ api_hostname }}/v0.1"
         ARTIFACTS_URL  = "http://{{ artifacts_hostname }}"
 
