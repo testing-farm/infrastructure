@@ -143,10 +143,28 @@ def test_unknown_request_not_found(artifacts_config: ArtifactsConfig, artifact_d
 
 @pytest.mark.artifacts
 @pytest.mark.live
+@pytest.mark.parametrize("store", ["legacy", "s3"])
+def test_old_paths_served(artifacts_config: ArtifactsConfig, artifact_dir: Path, store: str) -> None:
+    """Verify old `/testing-farm/<request-id>/` links from artifacts.osci.redhat.com still work, for both stores."""
+    if store == "legacy":
+        request_id, subdir = artifacts_config.legacy_request, artifacts_config.legacy_subdir
+    else:
+        request_id, subdir = artifacts_config.s3_subdir.split("/", 1)
+    root = f"/testing-farm/{request_id}/"
+    res = check_page(config=artifacts_config, path=root, marker=RESULT_TITLE)
+    assert res["status_code"] == 200 and res["has_marker"], f"{root} returned status {res['status_code']}"
+
+    path = f"{root}{subdir}/"
+    res = check_listing(config=artifacts_config, path=path)
+    assert res["listing"], f"{path} returned status {res['status_code']}, expected a listing"
+
+
+@pytest.mark.artifacts
+@pytest.mark.live
 @pytest.mark.parametrize(
     "path",
     [
-        "/testing-farm/{legacy_request}/",
+        "/testing-farm/",
         "/archive/{legacy_request}/",
         "/_artifacts_request_pending.html",
     ],

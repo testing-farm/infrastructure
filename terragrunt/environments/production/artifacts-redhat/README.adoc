@@ -158,6 +158,17 @@ After the MR merges, install the certificate over administrator SSH:
 
 Repeat the installation after every renewal and after every instance replacement.
 
+[[osci-certificate]]
+=== artifacts.osci.redhat.com
+
+nginx also answers as `artifacts.osci.redhat.com`, the hostname of the old artifacts server, with a certificate from the Red Hat IT CA (`2023 Certificate Authority RHCSv2`).
+It expires on 2027-11-11 and needs a manual renewal through Red Hat IT; the CI job does not cover it.
+The ansible-vault encrypted `fullchain.pem.vault` (leaf followed by the RHCSv2 intermediate) and `privkey.pem.vault` live under `ansible/secrets/certs/artifacts.osci.redhat.com/`.
+Install them the same way, as `/etc/pki/nginx/artifacts.osci.redhat.com.crt` and `/etc/pki/nginx/artifacts.osci.redhat.com.key`.
+To check the certificate before DNS points at the server, run the lifecheck with `--artifacts-host artifacts.osci.redhat.com` and the hostname mapped to the server's IP in `/etc/hosts`.
+
+Old links point at `/testing-farm/<request-id>/...`; nginx serves them at `/<request-id>/...` from either store, on both hostnames.
+
 == Validation & Lifecheck
 
 Verification is on-demand via pytest under `tests/artifacts/`. Run the suite from an approved RH-network client with direct SSH and HTTP/HTTPS reachability, keeping the administrator private key local.
@@ -214,7 +225,7 @@ The live lifecheck tests:
 * TLS certificate chain validity and hostname verification using the standard TLS context. Negotiated TLS version and cipher are returned as diagnostics, not checked against a separate cipher policy.
 * Nginx answers 403 for `/` and `/?list=true`: listing a directory on the mount makes S3 Files import the metadata of every entry in it, and the top holds every request. Every directory inside a request lists, like on the old server.
 * A request found only on the legacy NetApp serves its results viewer, lists with `?list=true` and lists its subdirectories.
-* A queued request gets the pending page with status 404 (skipped when the API has no queued request); an unknown request gets a plain 404. `/testing-farm/...`, `/archive/...` and the pending page itself answer 404.
+* A queued request gets the pending page with status 404 (skipped when the API has no queued request); an unknown request gets a plain 404. Old `/testing-farm/<request-id>/` links serve the request from either store; `/testing-farm/`, `/archive/...` and the pending page itself answer 404.
 * An NFSv4 mount with the `ro` option at the remotely resolved `/var/mnt/artifacts`, the installed S3 Files helper, a loaded, active and enabled `artifacts.service`, and `/etc/sysconfig/artifacts` naming the expected filesystem ID and mount-target IP. A runtime SOURCE of `127.0.0.1` is legitimate for the TLS proxy, so the check validates the configured backend instead of the source.
 * A probe uploaded to S3 that nginx serves with its exact bytes. Only `404 Not Found` is retried, until `ARTIFACTS_S3_SYNC_TIMEOUT`; authorization failures and wrong content fail immediately. A cross-origin GET of the probe then returns the expected CORS header, matching the results viewer's request path.
 * (Opt-in) Reboot verification, waiting for a changed boot ID and the read-only NFS mount before checking that the pre-reboot probe is still served and a new upload appears. Unexpected local errors fail immediately rather than being retried as server downtime.
