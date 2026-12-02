@@ -7,21 +7,26 @@ directly, so the server only reads.
 
 == What is baked in
 
-* `nginx`, CORS `*`, HTTP->HTTPS 301. Requests are served at `/<request-id>/`,
-  lifecheck probes at `/probe-lifecheck/`, and `/` answers 403 with or without
+* `nginx`, CORS `*`, HTTP->HTTPS 301. Testing Farm requests are served at
+  `/<request-id>/` from `testing-farm/` in the bucket, BaseOS CI artifacts at
+  `/baseos-ci/` from `baseos-ci/`, lifecheck probes at `/probe-lifecheck/`, and
+  `/` answers 403 with or without
   `?list=true`: listing a directory on the mount makes S3 Files import the metadata
   of every entry in it, and the top holds every request. Every directory inside a
   request serves its `index.html`, or the listing without one or with `?list=true`.
   nginx looks a request up in this order (see <<legacy-netapp>>):
-  . `archive/<request-id>` on the S3 Files mount;
+  . `testing-farm/<request-id>` on the S3 Files mount;
   . `testing-farm/<request-id>` on the legacy NetApp at `/var/mnt/legacy`;
   . the pending page with status 404, when
     `https://api.testing-farm.io/v0.1/requests/<request-id>` answers 2xx;
   . a plain 404.
   Old `artifacts.osci.redhat.com` links at `/testing-farm/<request-id>/` take the
   same lookup as `/<request-id>/`.
-  `.txt.gz` / `.log.gz` / `.json.gz` / `.xml.gz` / `.yaml.gz` are served as
-  `text/plain` with `Content-Encoding: gzip`.
+  Every directory under `/baseos-ci/` serves its `index.html`, or the listing
+  without one or with `?list=true`, and has no fallback.
+  `.txt` / `.log` / `.json` / `.xml` / `.yaml` are served as `text/plain; charset=utf-8`,
+  so browsers show them instead of downloading them. Their `.gz` variants get
+  `Content-Encoding: gzip` on top.
 * Read-only S3 Files (NFS-over-S3) mount at `/var/mnt/artifacts`: `amazon-efs-utils`
   (the AWS mount helper) is installed from the AWS prebuilt RHEL repo. The
   `artifacts.service` mounts it at boot from settings in EC2 user data

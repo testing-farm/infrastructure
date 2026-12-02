@@ -32,6 +32,11 @@ file:
       - "server_name artifacts.osci.redhat.com;"
   /etc/nginx/artifacts.d/server.conf:
     exists: true
+    contains:
+      - "root /var/mnt/artifacts/testing-farm;"
+      - "location ^~ /baseos-ci/ {"
+  /etc/nginx/artifacts.d/text.conf:
+    exists: true
   /usr/lib/systemd/system/nginx.service.d/10-artifacts.conf:
     exists: true
   # Storage is mounted at boot from EC2 user data, not baked into the image.

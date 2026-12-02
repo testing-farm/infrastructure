@@ -28,6 +28,7 @@ RUN bash /tmp/setup.sh && rm -vf /tmp/setup.sh
 COPY config/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY config/nginx/artifacts.conf /etc/nginx/conf.d/artifacts.conf
 COPY config/nginx/artifacts-server.conf /etc/nginx/artifacts.d/server.conf
+COPY config/nginx/artifacts-text.conf /etc/nginx/artifacts.d/text.conf
 COPY config/nginx/10-artifacts.conf /usr/lib/systemd/system/nginx.service.d/10-artifacts.conf
 COPY config/nginx/_artifacts_request_pending.html /usr/share/nginx/artifacts/_artifacts_request_pending.html
 
