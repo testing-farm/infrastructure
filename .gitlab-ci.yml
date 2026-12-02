@@ -647,3 +647,130 @@ publish/goss:
     AWS_DEFAULT_REGION: us-east-1
   script:
     - setup/publish_goss.sh
+
+# ---------------------------------------------------------------------------
+# RHEL 10 bootc artifact-server image, built on the Testing Farm Red Hat ranch:
+# container -> dgoss + qcow2 -> ami. See images/artifacts/README.adoc.
+#
+# Required CI/CD variables:
+#   TESTING_FARM_API_TOKEN_REDHAT  RH ranch token
+#   AUTH_JSON_IMAGES_PAAS          masked, base64 auth file with push access to
+#                                  images.paas.redhat.com/testingfarm
+#   VAULT_SECRET_ID                Vault secret id for the cloud credentials
+# ---------------------------------------------------------------------------
+.artifacts:
+  stage: deploy
+  image: quay.io/testing-farm/cli:latest
+  variables:
+    # image/artifacts/* targets live in Makefile.maintainer
+    IS_MAINTAINER: "1"
+    ARTIFACTS_IMAGE_REPO: images.paas.redhat.com/testingfarm/artifacts
+  before_script:
+    - export TESTING_FARM_API_TOKEN=$TESTING_FARM_API_TOKEN_REDHAT
+  rules:
+    # Run when the image sources change (docs excluded). On the default branch
+    # only for pushes: 'changes' is always true for schedules and manual runs.
+    - if: $CI_MERGE_REQUEST_IID
+      changes: &artifacts-changes
+        - images/artifacts/Containerfile
+        - images/artifacts/*.sh
+        - images/artifacts/*.fmf
+        - images/artifacts/*.py
+        - images/artifacts/*.yaml
+        - images/artifacts/build-arg-*
+        - images/artifacts/config/**/*
+      when: on_success
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      changes: *artifacts-changes
+      when: on_success
+
+image/artifacts/container:
+  extends: .artifacts
+  needs: []
+  script:
+    # Every pipeline builds its own tag, so a later pipeline can't swap the image
+    # under this one's qcow2. The default branch also tags :latest.
+    # TODO: per-pipeline MR tags accumulate in the registry, add a tag-expiry policy.
+    - |
+      if [ -n "${CI_MERGE_REQUEST_IID:-}" ]; then
+        IMAGE_REF="${ARTIFACTS_IMAGE_REPO}:mr-${CI_MERGE_REQUEST_IID}-${CI_PIPELINE_ID}"
+        IMAGE_TAGS=""
+      else
+        IMAGE_REF="${ARTIFACTS_IMAGE_REPO}:${CI_COMMIT_SHORT_SHA}"
+        IMAGE_TAGS="latest"
+      fi
+      echo "[i] IMAGE_REF=$IMAGE_REF IMAGE_TAGS=${IMAGE_TAGS:-<none>}"
+    - make image/artifacts/container TARGET_IMAGE="$IMAGE_REF" IMAGE_TAGS="$IMAGE_TAGS"
+    - echo "IMAGE_REF=$IMAGE_REF" > image.env
+  artifacts:
+    reports:
+      dotenv: image.env
+
+image/artifacts/dgoss:
+  extends: .artifacts
+  needs:
+    - job: image/artifacts/container
+      optional: true
+      artifacts: true
+  script:
+    - make image/artifacts/dgoss IMAGE="${IMAGE_REF:-$ARTIFACTS_IMAGE_REPO:latest}" | tee dgoss.log
+    # A request that discovers zero tests ends "skipped" and the CLI still exits 0,
+    # so fail unless the request result is "passed".
+    - |
+      # grep -m1, not '| head -1': head exiting early can SIGPIPE grep under pipefail.
+      api_url=$(grep -m1 -oE 'https://[^ ]+/requests/[0-9a-f-]{36}' dgoss.log || true)
+      [ -n "$api_url" ] || { echo "[E] could not find the testing-farm request URL in the dgoss output"; exit 1; }
+      # The cli image has python3 but no curl.
+      overall=$(python3 -c 'import sys, json, urllib.request; print((json.load(urllib.request.urlopen(sys.argv[1], timeout=30)).get("result") or {}).get("overall", ""))' "$api_url")
+      echo "[i] dgoss request overall result: ${overall:-<none>}"
+      [ "$overall" = "passed" ] || { echo "[E] dgoss did not pass (overall='${overall:-<none>}')"; exit 1; }
+
+image/artifacts/qcow2:
+  extends: .artifacts
+  needs:
+    - job: image/artifacts/container
+      optional: true
+      artifacts: true
+  script:
+    # Record the build request id for the ami job. A preset QCOW2_REQUEST or
+    # QCOW2_URL skips the build.
+    - |
+      if [ -z "${QCOW2_REQUEST:-}" ] && [ -z "${QCOW2_URL:-}" ]; then
+        make image/artifacts/qcow2 IMAGE="${IMAGE_REF:-$ARTIFACTS_IMAGE_REPO:latest}" | tee qcow2-build.log
+        QCOW2_REQUEST=$(grep -m1 -oE '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}' qcow2-build.log || true)
+        [ -n "$QCOW2_REQUEST" ] || { echo "[E] could not find the build request id in the qcow2 build output."; exit 1; }
+      fi
+    - |
+      : > qcow2.env
+      if [ -n "${QCOW2_REQUEST:-}" ]; then echo "QCOW2_REQUEST=${QCOW2_REQUEST}" >> qcow2.env; fi
+      if [ -n "${QCOW2_URL:-}" ]; then echo "QCOW2_URL=${QCOW2_URL}" >> qcow2.env; fi
+      cat qcow2.env
+  artifacts:
+    reports:
+      dotenv: qcow2.env
+
+image/artifacts/ami:
+  extends: .artifacts
+  needs:
+    - job: image/artifacts/qcow2
+      optional: true
+      artifacts: true
+    # Publish only images that passed the container checks.
+    - job: image/artifacts/dgoss
+      optional: true
+  variables:
+    QCOW2_ARCH: x86_64
+  script:
+    # tft-admin no-ops on an existing name, so every upload gets a unique one. MRs
+    # upload a throwaway AMI, the default branch an immutable per-commit AMI the
+    # deploy picks by name.
+    - |
+      [ -n "${QCOW2_REQUEST:-}" ] || [ -n "${QCOW2_URL:-}" ] || { echo "[E] neither QCOW2_REQUEST nor QCOW2_URL is set"; exit 1; }
+      if [ -n "${CI_MERGE_REQUEST_IID:-}" ]; then
+        IMAGE_NAME="artifacts-bootc-${QCOW2_ARCH}-mr-${CI_MERGE_REQUEST_IID}-${CI_PIPELINE_ID}"
+        REMOVE_AFTER_TEST=1
+      else
+        IMAGE_NAME="artifacts-bootc-${QCOW2_ARCH}-${CI_COMMIT_SHORT_SHA}"
+        REMOVE_AFTER_TEST=""
+      fi
+      make image/artifacts/ami IMAGE_NAME="$IMAGE_NAME" REMOVE_AFTER_TEST="$REMOVE_AFTER_TEST"

@@ -1,0 +1,37 @@
+# RHEL 10 image-mode (bootc) artifact storage server.
+#
+# Serves Testing Farm Red Hat ranch artifacts with nginx from a read-only
+# S3 Files (NFS-over-S3) mount at /var/mnt/artifacts. Workers upload to the S3
+# bucket directly, so the server only reads.
+ARG BASE_IMAGE=images.paas.redhat.com/testingfarm/rhel-bootc:10
+FROM $BASE_IMAGE
+
+# Supplied by build-arg-linux-amd64.
+ARG AMAZON_EFS_UTILS_VERSION
+
+COPY config/efs-utils.repo /etc/yum.repos.d/efs-utils.repo
+
+# Storage is mounted at boot from EC2 user data, not baked in.
+COPY --chmod=0755 config/mount-artifacts /usr/local/libexec/mount-artifacts
+COPY --chmod=0755 config/check-artifacts-mount /usr/local/libexec/check-artifacts-mount
+COPY config/artifacts.service /usr/lib/systemd/system/artifacts.service
+# Legacy artifacts on the NetApp, mounted on first access.
+COPY config/var-mnt-legacy.mount config/var-mnt-legacy.automount /usr/lib/systemd/system/
+COPY config/tmpfiles-artifacts.conf /usr/lib/tmpfiles.d/artifacts.conf
+
+# Install the packages, add a placeholder TLS cert, enable the services.
+# Kept in a standalone script so it can be linted with shellcheck.
+COPY --chmod=0755 setup.sh /tmp/setup.sh
+RUN bash /tmp/setup.sh && rm -vf /tmp/setup.sh
+
+# nginx: replace the main config (drops the stock default server) and add ours.
+COPY config/nginx/nginx.conf /etc/nginx/nginx.conf
+COPY config/nginx/artifacts.conf /etc/nginx/conf.d/artifacts.conf
+COPY config/nginx/artifacts-server.conf /etc/nginx/artifacts.d/server.conf
+COPY config/nginx/artifacts-text.conf /etc/nginx/artifacts.d/text.conf
+COPY config/nginx/10-artifacts.conf /usr/lib/systemd/system/nginx.service.d/10-artifacts.conf
+COPY config/nginx/_artifacts_request_pending.html /usr/share/nginx/artifacts/_artifacts_request_pending.html
+
+# Kernel/network tuning.
+COPY config/sysctl-artifacts.conf /usr/lib/sysctl.d/90-artifacts.conf
+COPY config/kargs-artifacts.toml /usr/lib/bootc/kargs.d/90-artifacts.toml

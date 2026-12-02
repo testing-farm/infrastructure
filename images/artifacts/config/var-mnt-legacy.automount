@@ -1,0 +1,9 @@
+# Mount the legacy NetApp on first access, so the boot does not wait for it.
+[Unit]
+Description=Legacy Testing Farm artifacts (NetApp, read-only) automount
+
+[Automount]
+Where=/var/mnt/legacy
+
+[Install]
+WantedBy=multi-user.target

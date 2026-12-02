@@ -1,0 +1,22 @@
+# Legacy Testing Farm and BaseOS CI artifacts, archived before the move to S3 Files.
+# nginx falls back to them when S3 Files has no `testing-farm/<request-id>` or
+# `baseos-ci/<path>`. Nothing orders nginx after this mount: a NetApp outage must
+# not stop serving S3 Files.
+#
+# NFSv3 with `nolock` and `mountproto=tcp` needs only TCP 111, 635 and 2049, the
+# ports the frontend security group allows. `soft` returns I/O errors when the
+# NetApp goes away. nginx waits for them in its workers, so `timeo=30,retrans=1`
+# keeps the wait at about 6 seconds per request: a burst of legacy requests during
+# an outage then only delays S3 Files requests briefly instead of blocking every
+# worker.
+[Unit]
+Description=Legacy Testing Farm artifacts (NetApp, read-only)
+Wants=network-online.target
+After=network-online.target
+
+[Mount]
+What=ntap-rdu2-c01-eng01-nfs01b.storage.rdu2.redhat.com:/engineering_ci_pipeline_rhel8_nfs
+Where=/var/mnt/legacy
+Type=nfs
+Options=ro,vers=3,mountproto=tcp,nolock,noatime,nordirplus,soft,timeo=30,retrans=1
+TimeoutSec=30
