@@ -1,0 +1,7 @@
+#cloud-config
+write_files:
+  - path: /etc/sysconfig/artifacts
+    permissions: "0644"
+    content: |
+      ARTIFACTS_FILESYSTEM_ID=${filesystem_id}
+      ARTIFACTS_MOUNT_TARGET_IP=${mount_target_ip}

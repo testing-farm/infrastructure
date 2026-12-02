@@ -1,0 +1,241 @@
+= Testing Farm Red Hat Artifact Server (Production)
+
+This directory contains the Terragrunt configuration for deploying the standalone `artifacts.redhat.testing.farm` service in production (TFT-4797 / TFT-4588).
+
+== Architecture & Scope
+
+The service serves artifacts at `https://artifacts.redhat.testing.farm/<REQUEST_ID>/` from a read-only S3 Files mount.
+Red Hat workers upload artifacts to the backing S3 bucket directly; the server accepts no uploads.
+The architecture comprises four Terragrunt units:
+
+1. `storage/`: Dedicated S3 Files storage backend (see `terragrunt/modules/artifacts-storage/README.adoc`).
+2. `security-group/`: Frontend security group allowing TCP 22/80/443 over the existing Red Hat private network.
+3. `ec2/`: Single on-demand `c6in.2xlarge` EC2 instance running the RHEL 10 bootc artifact-server image with S3 Files NFS client profile, attached to a persistent primary network interface.
+4. `dns/`: Route53 A record `artifacts.redhat.testing.farm`, in the existing `testing.farm` zone, pointing to the private IPv4 address of that interface.
+
+NOTE: The record lives in the public `testing.farm` zone, but that does *not* make the server Internet-facing. Administrators, artifact readers and workers connect directly over existing Red Hat corporate/VPN routing. No jump host is required; see <<deployment-gates>> for the private-network boundary.
+
+== Workspaces & Accounts
+
+[cols="1,2,1,1"]
+|===
+| Unit | Terraform Cloud Workspace | AWS Account | Region
+
+| `storage`
+| `production-artifacts-redhat-storage`
+| Red Hat (`727920394381`)
+| `us-east-1`
+
+| `security-group`
+| `production-artifacts-redhat-security-group`
+| Red Hat (`727920394381`)
+| `us-east-1`
+
+| `ec2`
+| `production-artifacts-redhat-ec2`
+| Red Hat (`727920394381`)
+| `us-east-1`
+
+| `dns`
+| `production-artifacts-redhat-dns`
+| Fedora (`125523088429`)
+| `us-east-1`
+|===
+
+== Deployment Identity
+
+The Red Hat units use the `redhat_us_east_1_artifacts_deploy` profile for IAM user `arr-testing-farm.prod.artifacts`, the same as the xref:storage/iam/README.adoc[storage leaf].
+The profile name does not grant permissions: install the xref:storage/iam/README.adoc[storage, network and bounded-IAM bootstrap policies] and the additional xref:ec2/iam/README.adoc[compute deployment policy] before planning the whole stack.
+The storage policy bundle alone cannot discover AMIs or deploy EC2 instances; do not substitute worker credentials or full-access policies.
+The Fedora DNS units retain their separate profile and account guards.
+
+For an existing deployment, an administrator must verify ownership and add the `StorageBackend=testing-farm-artifacts-redhat` authorization tag to the frontend security group, primary network interface, EC2 instance and root EBS volume before using the restricted compute policy.
+The restricted user cannot add that tag to unrelated existing resources; the storage backend has its own xref:storage/iam/README.adoc[adoption and boundary ordering requirements].
+The AWS provider applies the default authorization tag to both instances and EBS volumes in `RunInstances`, even with `enable_volume_tags = false`; separate root block-device tags are unnecessary.
+These are separately approved IAM/tagging operations, not actions performed by an offline test or plan.
+
+== Dependency Graph & Rollout Sequence
+
+Units are provisioned in sequence:
+
+```text
+storage -> security-group -> ec2 -> dns
+```
+
+1. *Storage*: Provision S3 bucket, S3 Files filesystem/mount target.
+2. *Security Group*: Provision TCP 22/80/443 ingress using the existing RH private-network access model described in <<deployment-gates>>. A worker source-SG reference does not grant access to corporate/VPN clients.
+3. *EC2*: Create the primary network interface with both security groups in the storage mount-target subnet, then launch on-demand `c6in.2xlarge` on it with the attached instance profile. The user data carries the storage settings, see <<storage-settings>>.
+4. *DNS*: Provision A record `artifacts.redhat.testing.farm` -> interface `private_ip` in the `testing.farm` zone (`Z03483601YAB0GHBRWO9`). This repository does not manage the zone, so the leaf sets its ID directly.
+
+== DNS Design Rationale (A Record vs CNAME)
+
+The stack uses a Route53 `A` record referencing the interface `private_ip` rather than a `CNAME` pointing to AWS EC2 private DNS.
+VPN and corporate Red Hat clients cannot be assumed to resolve Amazon-internal VPC hostnames. A direct `A` record ensures consistent resolution across internal networks without additional DNS forwarders.
+
+[[stable-ip]]
+=== Stable private IP
+
+The subnet is shared with the Red Hat workers, so an address the server releases can go to a new worker within seconds.
+The `artifacts-server` module therefore creates the primary network interface as its own resource, with `prevent_destroy` and `delete_on_termination = false`.
+AWS assigns the private IP when the interface is created, and the interface keeps it for its lifetime.
+Replacing the instance detaches the interface and attaches it to the new instance, so the A record and any client pinning the address keep working.
+The module outputs `private_ip` from the interface, not from the instance.
+
+[[deployment-gates]]
+== Runtime Inputs & Prerequisites
+
+WARNING: Keep the EC2 instance private. The pre-created primary interface never gets a public IP; do not add an Elastic IP or a second, public interface. Frontend ingress allows only TCP 22/80/443 from `0.0.0.0/0`, matching the existing RH model for routed private-network access, not the workers' all-port rule. This admits any IPv4 source with a route to the instance; privacy relies on the existing network boundary, not a CIDR allowlist. Review this policy before introducing public IPs, load balancers or new network paths. NFS to S3 Files remains isolated to the dedicated client security group on TCP 2049; the frontend security group allows NFS egress only to the legacy NetApp, see <<legacy-netapp>>. S3 public-access blocking is unchanged.
+
+Before provisioning the EC2 unit:
+
+* TFT-4795 must publish an accepted RHEL 10 bootc artifact-server release named `artifacts-bootc-x86_64-<CI_COMMIT_SHORT_SHA>`. Production applies the anchored `^artifacts-bootc-x86_64-[0-9a-f]{8}$` selector before choosing the newest available image by creation date in the provider's Red Hat AWS account. MR uploads named `artifacts-bootc-x86_64-mr-<iid>-<pipeline>` are ineligible even while they exist; cleanup is not the selection guard. A missing eligible release fails planning rather than falling back to an MR image or reaching apply with an empty AMI. `ARTIFACTS_SERVER_AMI` is no longer used. The module sets `ignore_ami_changes`, so a newer release does not replace a running instance; update it in place as described in <<updating>>. The newest release is used only when Terraform creates the instance. The release naming convention alone is not proof of runtime acceptance.
+* Administrator SSH uses the dedicated `tft-redhat-artifacts-admin` EC2 key pair in Red Hat account `727920394381`, region `us-east-1`, configured in `ec2/terragrunt.hcl`. The key pair holds the public half of the ed25519 key in `ansible/secrets/ssh/id_ed25519_redhat_artifacts_admin.pub`; the private key is ansible-vault encrypted at `ansible/secrets/ssh/id_ed25519_redhat_artifacts_admin`. The runner's `ARTIFACTS_ADMIN_KEY` is a local decrypted copy of that private key, not the EC2 key-pair name; see <<lifecheck-inputs>> for how to create it. Keep that private key off workers; the workers' key pair is not used for administrator access.
+
+[[storage-settings]]
+== Storage Settings
+
+The image's `artifacts.service` mounts the S3 Files filesystem read-only at `/var/mnt/artifacts`, and nginx starts only once the mount is up.
+It reads the filesystem ID and mount-target IP from `/etc/sysconfig/artifacts`.
+The `ec2` unit renders both from the `storage` outputs `file_system_id` and `mount_target_ipv4_address` into the cloud-init user data (`terragrunt/modules/artifacts-server/user-data.yaml.tftpl`).
+Without that file, `artifacts.service` fails and nginx stays down.
+
+The mount target belongs to the `storage` unit, so its IP outlives the instance.
+If the mount target is ever recreated, apply the `ec2` unit to update the user data, then rewrite `/etc/sysconfig/artifacts` on the running server and restart `artifacts.service`: cloud-init writes the file on the first boot only.
+
+The client role grants `s3files:ClientMount` only.
+Nothing on the server writes to the storage, so the mounted root needs no ownership setup.
+
+[[legacy-netapp]]
+== Legacy NetApp
+
+Requests archived before the move live on the old server's NetApp export `ntap-rdu2-c01-eng01-nfs01b.storage.rdu2.redhat.com:/engineering_ci_pipeline_rhel8_nfs`.
+The image mounts it read-only at `/var/mnt/legacy` and nginx falls back to it when S3 Files has no `archive/<REQUEST_ID>`.
+A request that neither storage holds but the Testing Farm API knows gets the pending page with status 404; anything else gets a plain 404.
+
+Export rule UR0325969 admits the server's private IP `10.31.11.198`.
+The mount uses NFSv3 with `nolock` and `mountproto=tcp`, so it needs only TCP 111 (rpcbind), 635 (mountd) and 2049 (NFS) to `10.11.141.112/32`, which the frontend security group allows in `egress_with_cidr_blocks`.
+A new NetApp IP needs a security group change; a new server IP needs a new export rule. The persistent interface (<<stable-ip>>) keeps the server IP across instance replacement.
+
+[[updating]]
+== Updating the Server
+
+Update a running server in place with `bootc`.
+The private IP, `/etc` (TLS certificate, storage settings) and `/var` all survive the update, so nothing else needs to change.
+Every default-branch pipeline of TFT-4795 pushes `images.paas.redhat.com/testingfarm/artifacts:<CI_COMMIT_SHORT_SHA>`, the same tag as the AMI name suffix.
+
+`images.paas.redhat.com/testingfarm/artifacts` allows anonymous pulls, so the server needs no pull secret.
+If the repository ever requires a login, put a pull-only secret in `/etc/ostree/auth.json` (`root:root`, `0600`) over administrator SSH, never in the image or the user data, which any process on the instance can read from IMDS.
+
+[source,bash]
+----
+ssh cloud-user@<private_ip>
+sudo bootc switch images.paas.redhat.com/testingfarm/artifacts:<CI_COMMIT_SHORT_SHA>
+sudo bootc status
+sudo systemctl reboot
+----
+
+Run the live lifecheck after the reboot.
+To return to the previous image, run `sudo bootc rollback` and reboot.
+
+Replace the instance only to rebuild it, for example after losing the root volume.
+Taint or replace `module.instance.aws_instance.ignore_ami[0]` in the `ec2` unit: Terraform launches the newest release AMI on the same interface, so the private IP stays the same.
+The new root volume starts with a fresh `/etc`, so install the TLS certificate again.
+
+== Certificate Management & Renewal
+
+nginx serves a Let's Encrypt certificate for `artifacts.redhat.testing.farm`.
+The baked self-signed certificate is a placeholder so nginx can start.
+
+The scheduled `renew/certs/artifacts` CI job runs `setup/renew_certs.sh artifacts.redhat.testing.farm`, which passes the DNS-01 challenge in the `testing.farm` Route53 zone and opens an MR with the ansible-vault encrypted `cert.pem.vault` and `privkey.pem.vault` under `ansible/secrets/certs/artifacts.redhat.testing.farm/`.
+The vault holds only the leaf certificate, so build the full chain with the Let's Encrypt intermediate before installing it.
+
+After the MR merges, install the certificate over administrator SSH:
+
+1. Decrypt the files locally with `ansible-vault view` and copy them to the server over a verified SSH channel. Keep the private key out of logs.
+2. Install the certificate at `/etc/pki/nginx/artifacts.crt` (`root:root`, `0644`) and the key at `/etc/pki/nginx/artifacts.key` (`root:root`, `0600`), then run `sudo restorecon` on both.
+3. Run `sudo nginx -t`, then `sudo systemctl reload nginx`. Restore the previous pair if the check fails.
+4. Run the live lifecheck's TLS test with normal hostname verification.
+
+Repeat the installation after every renewal and after every instance replacement.
+
+[[osci-certificate]]
+=== artifacts.osci.redhat.com
+
+nginx also answers as `artifacts.osci.redhat.com`, the hostname of the old artifacts server, with a certificate from the Red Hat IT CA (`2023 Certificate Authority RHCSv2`).
+It expires on 2027-11-11 and needs a manual renewal through Red Hat IT; the CI job does not cover it.
+The ansible-vault encrypted `fullchain.pem.vault` (leaf followed by the RHCSv2 intermediate) and `privkey.pem.vault` live under `ansible/secrets/certs/artifacts.osci.redhat.com/`.
+Install them the same way, as `/etc/pki/nginx/artifacts.osci.redhat.com.crt` and `/etc/pki/nginx/artifacts.osci.redhat.com.key`.
+To check the certificate before DNS points at the server, run the lifecheck with `--artifacts-host artifacts.osci.redhat.com` and the hostname mapped to the server's IP in `/etc/hosts`.
+
+Old links point at `/testing-farm/<request-id>/...`; nginx serves them at `/<request-id>/...` from either store, on both hostnames.
+
+== Validation & Lifecheck
+
+Verification is on-demand via pytest under `tests/artifacts/`. Run the suite from an approved RH-network client with direct SSH and HTTP/HTTPS reachability, keeping the administrator private key local.
+
+The lifecheck uploads probes to the bucket the way workers upload artifacts, then waits for nginx to serve them from the mount.
+The runner's AWS profile needs `s3:PutObject` and `s3:DeleteObject` on `arn:aws:s3:::<ARTIFACTS_S3_BUCKET>/probe-lifecheck/*`.
+`ARTIFACTS_AWS_PROFILE` defaults to `redhat_us_east_1_storage`, the workers' upload credentials.
+
+[[lifecheck-inputs]]
+Supply these inputs from the deployed outputs and the approved access handoff (not guessed values):
+
+`ARTIFACTS_HOST` and `ARTIFACTS_PRIVATE_IP`
+`ARTIFACTS_ADMIN_USER=cloud-user` and `ARTIFACTS_ADMIN_KEY`
+`ARTIFACTS_KNOWN_HOSTS` and optional `ARTIFACTS_CA_CERT`
+`ARTIFACTS_FILESYSTEM_ID` and `ARTIFACTS_MOUNT_TARGET_IP`
+`ARTIFACTS_S3_BUCKET` and optional `ARTIFACTS_AWS_PROFILE`
+
+`ARTIFACTS_ADMIN_KEY` points at a decrypted copy of the vaulted administrator key. Decrypt it from the repository root to a file outside the repository, readable only by you, and delete it when you finish:
+
+[source,bash]
+----
+umask 077
+ansible-vault view ansible/secrets/ssh/id_ed25519_redhat_artifacts_admin > ~/.ssh/tft-redhat-artifacts-admin
+chmod 0600 ~/.ssh/tft-redhat-artifacts-admin
+export ARTIFACTS_ADMIN_KEY=~/.ssh/tft-redhat-artifacts-admin
+----
+
+The pytest lifecheck CLI exposes corresponding `--artifacts-*` options. `ARTIFACTS_S3_SYNC_TIMEOUT` bounds how long the lifecheck waits for an uploaded probe to appear on the mount (default 300 seconds).
+
+Maintainer targets require `IS_MAINTAINER=1`. The whole-stack plan also supports the first deployment: DNS uses the configured zone ID and domain directly, without looking up the zone in AWS. During apply, Terragrunt deploys the EC2 dependency before DNS and requires its real outputs.
+
+[source,bash]
+----
+# 1. Run offline unit tests for helpers and DNS configuration
+make IS_MAINTAINER=1 test/artifacts/helpers
+
+# 2. Plan the whole Terragrunt stack, including DNS
+make IS_MAINTAINER=1 production/plan/artifacts-redhat
+
+# 3. Only after reviewing and approving that plan, deploy the stack
+make IS_MAINTAINER=1 production/apply/artifacts-redhat
+
+# 4. Execute live lifecheck against the commissioned server
+make IS_MAINTAINER=1 test/artifacts/lifecheck
+
+# 5. Only with separate reboot approval, execute reboot validation
+make IS_MAINTAINER=1 test/artifacts/lifecheck/reboot
+----
+
+The live lifecheck tests:
+
+* DNS resolution of `artifacts.redhat.testing.farm` to private IP.
+* HTTP port 80 -> HTTPS port 443 redirection.
+* TLS certificate chain validity and hostname verification using the standard TLS context. Negotiated TLS version and cipher are returned as diagnostics, not checked against a separate cipher policy.
+* Nginx answers 403 for `/` and `/?list=true`: listing a directory on the mount makes S3 Files import the metadata of every entry in it, and the top holds every request. Every directory inside a request lists, like on the old server.
+* A request found only on the legacy NetApp serves its results viewer, lists with `?list=true` and lists its subdirectories.
+* A queued request gets the pending page with status 404 (skipped when the API has no queued request); an unknown request gets a plain 404. Old `/testing-farm/<request-id>/` links serve the request from either store; `/testing-farm/`, `/archive/...` and the pending page itself answer 404.
+* An NFSv4 mount with the `ro` option at the remotely resolved `/var/mnt/artifacts`, the installed S3 Files helper, a loaded, active and enabled `artifacts.service`, and `/etc/sysconfig/artifacts` naming the expected filesystem ID and mount-target IP. A runtime SOURCE of `127.0.0.1` is legitimate for the TLS proxy, so the check validates the configured backend instead of the source.
+* A probe uploaded to S3 that nginx serves with its exact bytes. Only `404 Not Found` is retried, until `ARTIFACTS_S3_SYNC_TIMEOUT`; authorization failures and wrong content fail immediately. A cross-origin GET of the probe then returns the expected CORS header, matching the results viewer's request path.
+* (Opt-in) Reboot verification, waiting for a changed boot ID and the read-only NFS mount before checking that the pre-reboot probe is still served and a new upload appears. Unexpected local errors fail immediately rather than being retried as server downtime.
+
+Probe cleanup deletes the run's probe objects from the bucket, including after a failed upload; a failed delete fails the lifecheck. The bucket is versioned, so each delete leaves a delete marker; arrange separately approved version cleanup if complete removal is required.
+
+Offline helper tests do not prove the image's actual IAM/TLS transport or SELinux behavior. Before declaring acceptance, corroborate enforcing-SELinux NFS serving, then run separately approved missing-storage/fail-closed and path-escape checks. Broader CORS GET/HEAD/OPTIONS/error and gzip checks remain required; reboot/fault tests and any worker canary each need explicit approval.
+
+== Recovery & Troubleshooting
+
+* *Instance replacement*: Changing the administrator key pair or the user data can replace or restart the EC2 instance; a new AMI does not. Review the plan and obtain deployment approval before applying. The instance comes back on the same network interface and private IP, and the S3 Files filesystem retains all stored artifacts. Reinstall the TLS certificate afterwards.
+* *Network interface*: The interface has `prevent_destroy`. Destroying it releases the private IP to the shared subnet, and the A record follows the new address only after the `dns` unit applies.
+* *Storage protection*: Do not destroy the `storage` module while troubleshooting compute. S3 Files synchronizes asynchronously with the backing S3 bucket.

@@ -410,6 +410,9 @@ production/plan/eks: .FORCE  ## Plan deployment | production | eks
 production/plan/artemis: .FORCE  ## Plan deployment | production | artemis
 	$(call run_terragrunt,production/artemis,plan)
 
+production/plan/artifacts-redhat: .FORCE  ## Plan deployment | production | artifacts-redhat
+	$(call run_terragrunt,production/artifacts-redhat,plan)
+
 production/apply: .FORCE  ## Deploy | production | all
 	$(call run_terragrunt,production,apply)
 
@@ -418,6 +421,9 @@ production/apply/eks: .FORCE  ## Deploy | production | eks
 
 production/apply/artemis: .FORCE  ## Deploy | production | artemis
 	$(call run_terragrunt,production/artemis,apply)
+
+production/apply/artifacts-redhat: .FORCE  ## Deploy | production | artifacts-redhat
+	$(call run_terragrunt,production/artifacts-redhat,apply)
 
 update/api/settings: .FORCE  ## Deploy API settings to production (graceful reload)
 	$(call check_deployment_branch)
@@ -631,6 +637,20 @@ image/artifacts/ami: .FORCE  ## Upload artifact-server qcow2 to AWS as an AMI vi
 		-e QCOW2_ARCH="$(QCOW2_ARCH)" \
 		-s VAULT_SECRET_ID="$$VAULT_SECRET_ID" \
 		--plan /images/artifacts/upload
+
+# The lifecheck uploads probes to S3 with the workers' upload credentials.
+ARTIFACTS_AWS_PROFILE ?= redhat_us_east_1_storage
+
+test/artifacts/lifecheck: .FORCE  ## Run live lifecheck on Red Hat artifact server
+	poetry run python -m pytest $(PYTEST_OPTIONS) -vvv tests/artifacts/test_lifecheck.py --live-artifacts \
+		--artifacts-aws-profile "$(ARTIFACTS_AWS_PROFILE)"
+
+test/artifacts/lifecheck/reboot: .FORCE  ## Run live lifecheck with opt-in reboot on Red Hat artifact server
+	poetry run python -m pytest $(PYTEST_OPTIONS) -vvv tests/artifacts/test_lifecheck.py --live-artifacts \
+		--artifacts-aws-profile "$(ARTIFACTS_AWS_PROFILE)" --artifacts-allow-reboot
+
+test/artifacts/helpers: .FORCE  ## Run offline unit tests for artifact server lifecheck helpers
+	poetry run python -m pytest $(PYTEST_OPTIONS) -vvv tests/artifacts -m 'not live'
 
 generate/dev/citool-config/local: .FORCE  ## Generate citool-config | dev
 	WORKER=worker-local poetry run python setup/generate_environment.py dev
