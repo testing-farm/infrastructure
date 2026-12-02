@@ -25,9 +25,9 @@ directly, so the server only reads.
   Every directory under `/baseos-ci/` serves its `index.html`, or the listing
   without one or with `?list=true`. nginx looks a BaseOS CI path up in
   `baseos-ci/` on the S3 Files mount, then in `baseos-ci/` on the legacy NetApp.
-  `.txt` / `.log` / `.json` / `.xml` / `.yaml` are served as `text/plain; charset=utf-8`,
-  so browsers show them instead of downloading them. Their `.gz` variants get
-  `Content-Encoding: gzip` on top.
+  `.txt` / `.log` / `.json` / `.xml` / `.yaml` / `.verbose` are served as
+  `text/plain; charset=utf-8`, so browsers show them instead of downloading them.
+  Their `.gz` variants get `Content-Encoding: gzip` on top.
 * Read-only S3 Files (NFS-over-S3) mount at `/var/mnt/artifacts`: `amazon-efs-utils`
   (the AWS mount helper) is installed from the AWS prebuilt RHEL repo. The
   `artifacts.service` mounts it at boot from settings in EC2 user data
