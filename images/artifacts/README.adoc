@@ -23,7 +23,8 @@ directly, so the server only reads.
   Old `artifacts.osci.redhat.com` links at `/testing-farm/<request-id>/` take the
   same lookup as `/<request-id>/`.
   Every directory under `/baseos-ci/` serves its `index.html`, or the listing
-  without one or with `?list=true`, and has no fallback.
+  without one or with `?list=true`. nginx looks a BaseOS CI path up in
+  `baseos-ci/` on the S3 Files mount, then in `baseos-ci/` on the legacy NetApp.
   `.txt` / `.log` / `.json` / `.xml` / `.yaml` are served as `text/plain; charset=utf-8`,
   so browsers show them instead of downloading them. Their `.gz` variants get
   `Content-Encoding: gzip` on top.
@@ -51,8 +52,8 @@ Requests archived before the move to S3 Files live on the old server's NetApp ex
 
 Nothing orders nginx after the mount, so nginx starts and serves S3 Files without the
 NetApp. During an outage, though, every request that reaches the NetApp blocks an nginx
-worker until the NetApp call fails. That includes legacy requests and also unknown or
-queued request IDs. A test that blocked the NetApp on 2026-12-01 showed:
+worker until the NetApp call fails. That includes legacy requests, unknown or queued
+request IDs, and every `/baseos-ci/` path missing from S3 Files. A test that blocked the NetApp on 2026-12-01 showed:
 
 * with `timeo=100,retrans=2`, a legacy request failed after 31 seconds, and 40 concurrent
   ones stalled every worker, so S3 Files requests timed out as well;

@@ -1,6 +1,7 @@
-# Legacy Testing Farm artifacts, archived before the move to S3 Files. nginx falls
-# back to them when S3 Files has no `testing-farm/<request-id>`. Nothing orders nginx
-# after this mount: a NetApp outage must not stop serving S3 Files.
+# Legacy Testing Farm and BaseOS CI artifacts, archived before the move to S3 Files.
+# nginx falls back to them when S3 Files has no `testing-farm/<request-id>` or
+# `baseos-ci/<path>`. Nothing orders nginx after this mount: a NetApp outage must
+# not stop serving S3 Files.
 #
 # NFSv3 with `nolock` and `mountproto=tcp` needs only TCP 111, 635 and 2049, the
 # ports the frontend security group allows. `soft` returns I/O errors when the
