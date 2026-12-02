@@ -581,6 +581,57 @@ test/terraform/modules:  ## Run terratest tests for Teraform modules
 	env -C terragrunt/modules/gitlab/project/test go test -v
 	env -C terragrunt/modules/gitlab/schedules/test go test -v
 
+# TARGET_IMAGE is the tag the container plan pushes, IMAGE_TAGS optional extra
+# tags, IMAGE the tag the dgoss and qcow2 plans pull. CI sets a per-pipeline tag.
+# AUTH_JSON_IMAGES_PAAS is the base64 auth file for images.paas.redhat.com.
+TARGET_IMAGE ?= images.paas.redhat.com/testingfarm/artifacts:latest
+IMAGE ?= $(TARGET_IMAGE)
+
+# testing-farm shlex-splits each -e value again, so the inner quotes keep
+# space-separated IMAGE_TAGS in one variable.
+image/artifacts/container: .FORCE  ## Build & push RHEL 10 bootc artifact-server image | Testing Farm
+	testing-farm request --skip-summary \
+		-e ENABLE_PUSH=yes -e TARGET_IMAGE="$(TARGET_IMAGE)" \
+		$(if $(IMAGE_TAGS),-e "IMAGE_TAGS='$(IMAGE_TAGS)'") \
+		-s AUTH_JSON="$$AUTH_JSON_IMAGES_PAAS" \
+		--plan /images/artifacts/container
+
+# dgoss-tests starts a Docker daemon, so it needs a VM: --compose provisions one.
+# Fedora ships a usable docker package.
+DGOSS_COMPOSE ?= Fedora-latest
+
+image/artifacts/dgoss: .FORCE  ## Run dgoss checks against the built artifact-server container image | Testing Farm
+	testing-farm request --skip-summary --arch x86_64 --compose "$(DGOSS_COMPOSE)" \
+		-e IMAGE="$(IMAGE)" \
+		$(if $(AUTH_JSON_IMAGES_PAAS),-s DOCKER_AUTH_CONFIG_BASE64="$$AUTH_JSON_IMAGES_PAAS") \
+		--plan /images/artifacts/dgoss
+
+image/artifacts/qcow2: .FORCE  ## Build RHEL 10 bootc artifact-server qcow2 | Testing Farm
+	testing-farm request --skip-summary --arch x86_64 --compose RHEL-10-Nightly \
+		-e IMAGE="$(IMAGE)" \
+		-s AUTH_JSON="$$AUTH_JSON_IMAGES_PAAS" \
+		--plan /images/artifacts/qcow2
+
+image/artifacts/qcow2-url: .FORCE  ## Derive the qcow2 download URL from a qcow2 build request (needs REQUEST)
+	images/artifacts/qcow2-url.py "$(REQUEST)"
+
+QCOW2_ARCH ?= x86_64
+IMAGE_NAME ?= artifacts-bootc-$(QCOW2_ARCH)
+
+# Pass QCOW2_REQUEST or a ready QCOW2_URL. A QCOW2_REQUEST is turned into the URL
+# here, from the Testing Farm API. IMAGE_NAME must be unique per upload
+# (tft-admin no-ops on an existing name). REMOVE_AFTER_TEST=1 deletes the upload.
+image/artifacts/ami: .FORCE  ## Upload artifact-server qcow2 to AWS as an AMI via Testing Farm (needs QCOW2_REQUEST or QCOW2_URL, and VAULT_SECRET_ID)
+	qcow2_url="$(QCOW2_URL)"; \
+	[ -n "$$qcow2_url" ] || qcow2_url=$$(images/artifacts/qcow2-url.py "$(QCOW2_REQUEST)") || exit 1; \
+	testing-farm request --skip-summary \
+		-e QCOW2_URL="$$qcow2_url" \
+		$(if $(REMOVE_AFTER_TEST),-e REMOVE_AFTER_TEST="$(REMOVE_AFTER_TEST)") \
+		-e IMAGE_NAME="$(IMAGE_NAME)" \
+		-e QCOW2_ARCH="$(QCOW2_ARCH)" \
+		-s VAULT_SECRET_ID="$$VAULT_SECRET_ID" \
+		--plan /images/artifacts/upload
+
 generate/dev/citool-config/local: .FORCE  ## Generate citool-config | dev
 	WORKER=worker-local poetry run python setup/generate_environment.py dev
 

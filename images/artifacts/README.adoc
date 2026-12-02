@@ -1,0 +1,153 @@
+= RHEL 10 bootc artifact storage server image
+
+Image-mode (bootc) RHEL 10 image for the Testing Farm Red Hat ranch artifact
+storage server. Serves artifacts with `nginx` from a read-only S3 Files
+(NFS-over-S3) mount at `/var/mnt/artifacts`. Workers upload to the S3 bucket
+directly, so the server only reads.
+
+== What is baked in
+
+* `nginx`, CORS `*`, HTTP->HTTPS 301. Testing Farm requests are served at
+  `/<request-id>/` from `testing-farm/` in the bucket, BaseOS CI artifacts at
+  `/baseos-ci/` from `baseos-ci/`, lifecheck probes at `/probe-lifecheck/`, and
+  `/` answers 403 with or without
+  `?list=true`: listing a directory on the mount makes S3 Files import the metadata
+  of every entry in it, and the top holds every request. Every directory inside a
+  request serves its `index.html`, or the listing without one or with `?list=true`.
+  nginx looks a request up in this order (see <<legacy-netapp>>):
+  . `testing-farm/<request-id>` on the S3 Files mount;
+  . `testing-farm/<request-id>` on the legacy NetApp at `/var/mnt/legacy`;
+  . the pending page with status 404, when
+    `https://api.testing-farm.io/v0.1/requests/<request-id>` answers 2xx;
+  . a plain 404.
+  Old `artifacts.osci.redhat.com` links at `/testing-farm/<request-id>/` take the
+  same lookup as `/<request-id>/`.
+  Every directory under `/baseos-ci/` serves its `index.html`, or the listing
+  without one or with `?list=true`. nginx looks a BaseOS CI path up in
+  `baseos-ci/` on the S3 Files mount, then in `baseos-ci/` on the legacy NetApp.
+  `.txt` / `.log` / `.json` / `.xml` / `.yaml` / `.verbose` are served as
+  `text/plain; charset=utf-8`, so browsers show them instead of downloading them.
+  Their `.gz` variants get `Content-Encoding: gzip` on top.
+* Read-only S3 Files (NFS-over-S3) mount at `/var/mnt/artifacts`: `amazon-efs-utils`
+  (the AWS mount helper) is installed from the AWS prebuilt RHEL repo. The
+  `artifacts.service` mounts it at boot from settings in EC2 user data
+  (see <<storage-backend>>). The nginx binds to that service and checks the mount
+  before it starts (`config/nginx/10-artifacts.conf`).
+* Kernel/network tuning: BBR + fq, TCP buffers, `somaxconn`, sunrpc slots via
+  `/usr/lib/sysctl.d/` and `/usr/lib/bootc/kargs.d/`; nginx raises its own
+  `worker_rlimit_nofile`.
+
+[[legacy-netapp]]
+== Legacy NetApp
+
+Requests archived before the move to S3 Files live on the old server's NetApp export
+`ntap-rdu2-c01-eng01-nfs01b.storage.rdu2.redhat.com:/engineering_ci_pipeline_rhel8_nfs`.
+`var-mnt-legacy.automount` mounts it read-only at `/var/mnt/legacy` on first access, with
+`ro,vers=3,mountproto=tcp,nolock,noatime,nordirplus,soft,timeo=30,retrans=1`:
+
+* `nolock` and `mountproto=tcp` keep it to TCP 111, 635 and 2049, the ports the
+  frontend security group allows;
+* `soft` returns I/O errors when the NetApp goes away, instead of hanging forever;
+* `timeo=30,retrans=1` gives up after about 6 seconds.
+
+Nothing orders nginx after the mount, so nginx starts and serves S3 Files without the
+NetApp. During an outage, though, every request that reaches the NetApp blocks an nginx
+worker until the NetApp call fails. That includes legacy requests, unknown or queued
+request IDs, and every `/baseos-ci/` path missing from S3 Files. A test that blocked the NetApp on 2026-12-01 showed:
+
+* with `timeo=100,retrans=2`, a legacy request failed after 31 seconds, and 40 concurrent
+  ones stalled every worker, so S3 Files requests timed out as well;
+* with `timeo=30,retrans=1`, a legacy request fails with 500 after 6.5 seconds and an
+  unknown one after 12.5 seconds; under the same 40 requests one S3 Files request waited
+  20 seconds, the rest answered in 0.45 seconds.
+
+A larger burst can still delay S3 Files requests. Serving the NetApp from a separate
+nginx instance would isolate it fully. The export rule admits the server's private IP
+only.
+
+The pending page calls the Testing Farm API through the Amazon resolver `169.254.169.253`,
+which needs the `httpd_can_network_connect` SELinux boolean.
+
+[[storage-backend]]
+== Storage backend
+
+The S3 Files filesystem ID and mount-target IP are outputs of
+`terragrunt/modules/artifacts-storage` (`file_system_id` and
+`mount_target_ipv4_address`). The image does not bake them in. The deploy
+passes them as EC2 user data, and cloud-init, enabled in the base
+image, writes them for `artifacts.service`:
+
+[source,yaml]
+----
+#cloud-config
+write_files:
+  - path: /etc/sysconfig/artifacts
+    permissions: "0644"
+    content: |
+      ARTIFACTS_FILESYSTEM_ID=<file_system_id>
+      ARTIFACTS_MOUNT_TARGET_IP=<mount_target_ipv4_address>
+----
+
+Without that file the service fails and nginx stays down.
+
+== Build
+
+Every step runs on the Testing Farm *Red Hat ranch*, because the base image
+`images.paas.redhat.com/testingfarm/rhel-bootc:10` lives on an internal registry.
+
+* `container.fmf` runs the upstream
+  https://gitlab.com/testing-farm/tests/-/tree/main/container[`/container/build`] test,
+  which builds the `Containerfile` with `buildah` and pushes it.
+* `qcow2.fmf` imports the upstream
+  https://gitlab.com/testing-farm/tests/-/tree/main/image-mode/qcow2[`/image-mode/qcow2/build`]
+  plan, which builds a qcow2 from the pushed image with `bootc-image-builder`.
+* `upload.fmf` imports the upstream `/testing-farm/upload-qcow2/aws` plan, which
+  uploads the qcow2 to AWS with `tft-admin`. `make image/artifacts/ami` first derives
+  the qcow2 URL from the build request with `qcow2-url.py`. It reads the URL from the
+  Testing Farm API, because the GitLab runner cannot reach the Red Hat ranch artifact
+  server.
+
+The `dgoss.fmf` plan runs the upstream `/dgoss/dgoss-tests` test against the pushed image.
+The `goss.yaml` holds the checks for the container image, `goss-vm.yaml` holds the checks for
+the booted instance (e.g. services, the read-only mount, ports, kargs, etc.).
+
+[source,bash]
+----
+# AUTH_JSON_IMAGES_PAAS goes to Testing Farm as a secret, so use an auth file that
+# holds only the images.paas.redhat.com login.
+podman login --authfile "$XDG_RUNTIME_DIR/paas-auth.json" images.paas.redhat.com
+export AUTH_JSON_IMAGES_PAAS=$(base64 -w0 "$XDG_RUNTIME_DIR/paas-auth.json")
+
+make image/artifacts/container
+make image/artifacts/qcow2
+QCOW2_REQUEST=<qcow2-request-id> VAULT_SECRET_ID=<id> REMOVE_AFTER_TEST=1 make image/artifacts/ami
+----
+
+== CI
+
+GitLab CI runs `image/artifacts/{container,dgoss,qcow2,ami}` when the image
+sources change, on MRs and on pushes to the default branch. See `.gitlab-ci.yml` for
+the required CI/CD variables.
+
+* Each pipeline pushes its own image tag (`:mr-<iid>-<pipeline-id>` on MRs,
+  `:<commit-sha>` plus `:latest` on the default branch), and builds the qcow2 from it.
+* MRs upload `artifacts-bootc-x86_64-mr-<iid>-<pipeline-id>` with `REMOVE_AFTER_TEST`,
+  which removes the AMI and its snapshot in both us-east-1 and us-east-2.
+* The default branch uploads an immutable `artifacts-bootc-x86_64-<commit-sha>`. The
+  deploy picks the newest AMI matching `^artifacts-bootc-x86_64-[0-9a-f]{8}$`, so keep
+  that name.
+
+== TLS certificate
+
+nginx answers as `artifacts.redhat.testing.farm` and as `artifacts.osci.redhat.com`,
+the old artifacts server hostname. Both server blocks include the same
+`/etc/nginx/artifacts.d/server.conf` (`config/nginx/artifacts-server.conf`), so they
+serve the same content.
+
+The image ships self-signed placeholders at `/etc/pki/nginx/artifacts.{crt,key}` and
+`/etc/pki/nginx/artifacts.osci.redhat.com.{crt,key}` so nginx starts. The server is
+private, so the Let's Encrypt cert for `artifacts.redhat.testing.farm` comes from the
+DNS-01 / Route53 flow in `setup/renew_certs.sh`. The `artifacts.osci.redhat.com` cert
+comes from the Red Hat IT CA and is vaulted under
+`ansible/secrets/certs/artifacts.osci.redhat.com/`. The deploy installs both over
+these paths.
