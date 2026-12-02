@@ -1,0 +1,85 @@
+---
+# Container-scope checks: image contents only, run by the dgoss plan. dgoss
+# starts the image as a container, so it cannot verify running services, the real
+# NFS mount, listening ports or kargs - those live in goss-vm.yaml.
+package:
+  nginx:
+    installed: true
+  openssh-server:
+    installed: true
+  stunnel:
+    installed: true
+  nfs-utils:
+    installed: true
+  amazon-efs-utils:
+    installed: true
+
+file:
+  /usr/local/libexec/check-artifacts-mount:
+    exists: true
+    mode: "0755"
+  /usr/local/libexec/mount-artifacts:
+    exists: true
+    mode: "0755"
+  /etc/yum.repos.d/efs-utils.repo:
+    exists: true
+  /etc/nginx/nginx.conf:
+    exists: true
+  /etc/nginx/conf.d/artifacts.conf:
+    exists: true
+    contains:
+      - "server_name artifacts.redhat.testing.farm;"
+      - "server_name artifacts.osci.redhat.com;"
+  /etc/nginx/artifacts.d/server.conf:
+    exists: true
+  /usr/lib/systemd/system/nginx.service.d/10-artifacts.conf:
+    exists: true
+  # Storage is mounted at boot from EC2 user data, not baked into the image.
+  /usr/lib/systemd/system/artifacts.service:
+    exists: true
+    contains:
+      - "EnvironmentFile=/etc/sysconfig/artifacts"
+      - "ExecStart=/usr/local/libexec/mount-artifacts"
+  /usr/lib/systemd/system/var-mnt-legacy.mount:
+    exists: true
+    contains:
+      - "Where=/var/mnt/legacy"
+      - "/^Options=ro,/"
+      - "soft,timeo=30,retrans=1"
+  /usr/lib/systemd/system/var-mnt-legacy.automount:
+    exists: true
+  /usr/share/nginx/artifacts/_artifacts_request_pending.html:
+    exists: true
+  /usr/lib/sysctl.d/90-artifacts.conf:
+    exists: true
+  /usr/lib/bootc/kargs.d/90-artifacts.toml:
+    exists: true
+  /etc/pki/nginx/artifacts.crt:
+    exists: true
+  /etc/pki/nginx/artifacts.key:
+    exists: true
+    mode: "0600"
+  /etc/pki/nginx/artifacts.osci.redhat.com.crt:
+    exists: true
+  /etc/pki/nginx/artifacts.osci.redhat.com.key:
+    exists: true
+    mode: "0600"
+  /usr/lib/tmpfiles.d/artifacts.conf:
+    exists: true
+    contains:
+      - "d /var/mnt/artifacts 0755 root root -"
+      - "d /var/mnt/legacy 0755 root root -"
+  # Enablement symlinks: systemd is not running under dgoss, so assert the
+  # symlinks `systemctl enable` wrote rather than service state.
+  /etc/systemd/system/multi-user.target.wants/nginx.service:
+    exists: true
+    filetype: symlink
+  /etc/systemd/system/multi-user.target.wants/sshd.service:
+    exists: true
+    filetype: symlink
+  /etc/systemd/system/multi-user.target.wants/artifacts.service:
+    exists: true
+    filetype: symlink
+  /etc/systemd/system/multi-user.target.wants/var-mnt-legacy.automount:
+    exists: true
+    filetype: symlink

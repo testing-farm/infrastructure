@@ -1,0 +1,50 @@
+summary: Run dgoss checks on the artifact-server image
+
+description: |
+    Run the upstream testing-farm/tests ``/dgoss/dgoss-tests`` test
+    (https://gitlab.com/testing-farm/tests/-/tree/main/dgoss) against the
+    container image produced by the ``container`` plan, using the container-scope
+    ``goss.yaml`` in this directory.
+
+    dgoss starts the image as a container, so it only verifies image *contents*
+    (packages, files, the storage mount service). The booted-VM
+    checks - services running, the real NFS mount, listening ports, kargs - live
+    in ``goss-vm.yaml`` and are run against a booted guest, not here.
+
+    Required variables:
+
+      IMAGE     ... Container image to test (the one the container plan pushed,
+                    e.g. images.paas.redhat.com/testingfarm/artifacts:latest).
+
+    Optional variables:
+
+      DOCKER_AUTH_CONFIG_BASE64 ... base64 of ~/.docker/config.json, when IMAGE is
+                    in a registry that needs authentication. Sensitive, pass as a
+                    Testing Farm secret (``-s``).
+
+environment:
+  USER: root
+  GOSS_VERSION: v0.4.10
+  IMAGE: images.paas.redhat.com/testingfarm/artifacts:latest
+  GOSS_YAML: file:///var/tmp/goss.yaml
+
+discover:
+  how: fmf
+  url: https://gitlab.com/testing-farm/tests
+  test:
+    - /dgoss/dgoss-tests
+
+# dgoss-tests starts a Docker daemon, so this must run on a VM. The Makefile / CI
+# request it with --compose, which replaces this provision.
+provision:
+  how: virtual
+
+# The upstream test downloads GOSS_YAML with curl. Copy the goss.yaml of the
+# plan's own tree to that path, so a request tests the checks of its commit.
+prepare:
+  - name: Copy goss.yaml from the plan tree
+    how: shell
+    script: install -m 0644 "$TMT_TREE/images/artifacts/goss.yaml" /var/tmp/goss.yaml
+
+execute:
+  how: tmt
