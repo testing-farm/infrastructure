@@ -21,9 +21,10 @@ checks:
     - "[test-schedule-runner-multihost] running test schedule of {{ SCHEDULE_ENTRIES }} entries"
     - "[test-schedule-report] Result of testing: {{ RESULT }}"
 
-  literal-strings[citool-debug.txt]:
-    - "[test-schedule-report] results saved into results.xml"
-    - "[test-schedule-report] results saved into results-junit.xml"
+  literal-strings[results.xml]:
+    - "<testsuites"
+  literal-strings[results-junit.xml]:
+    - "<testsuites"
 
   literal-patterns:
     - "[testing-farm-request] Connected to Testing Farm Service 'https://api.dev.testing-farm.io', 'https://internal.api.dev.testing-farm.io'"
@@ -41,6 +42,5 @@ checks:
           - tmt
 
   artifacts:
-    - "citool-debug.txt"
-    - "citool-debug.verbose.txt"
     - "results.xml"
+    - "results-junit.xml"
