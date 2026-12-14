@@ -1,0 +1,430 @@
+= Directory archives on the Red Hat ranch artifact server
+:toc:
+
+Plan to let users download a Testing Farm request, or any directory in it, as a
+single `tar.gz` from `artifacts.redhat.testing.farm`. The change lives in the
+bootc image in `images/artifacts`.
+
+== Why
+
+The artifact server no longer offers rsync. Users who pulled whole request
+directories with `rsync --recursive` now have to crawl the nginx listings, for
+example:
+
+[source,shell]
+----
+wget -r -np -nH --cut-dirs=1 -l inf -e robots=off https://artifacts.redhat.testing.farm/<request-id>/<dir>/
+----
+
+That works, but users asked for one download per directory.
+
+== Interface
+
+[source]
+----
+GET /<request-id>?archive=tar.gz
+GET /<request-id>/?archive=tar.gz
+GET /<request-id>/<dir>?archive=tar.gz
+GET /<request-id>/<dir>/?archive=tar.gz
+----
+
+* `<dir>` is any directory in the request, at any depth, with or without the
+  trailing slash.
+* The response is `application/gzip`, streamed as nginx reads it, with
+  `Content-Disposition: attachment; filename="<request-id>[_<dir>].tar.gz"`. In
+  the file name, `/` becomes `_` and anything outside `[A-Za-z0-9._-]` is dropped.
+* Old `/testing-farm/<request-id>/...` links and requests on the legacy NetApp
+  work the same way.
+* `tar.gz` is the only format. Any other `archive` argument on a request path
+  answers 400 with `Unsupported archive argument, use ?archive=tar.gz.`: a bare
+  `?archive`, an empty `?archive=`, `zip`, `tgz`, `TAR.GZ`. The format stays in
+  the URL so that we can add `zip` or `tar.zst` later without changing what
+  existing URLs return.
+* `?archive=tar.gz` on a file answers 400 with
+  `Not a directory, only directories can be archived.`
+* Without an `archive` argument, nothing changes.
+
+For users:
+
+[source,shell]
+----
+curl -fOJ 'https://artifacts.redhat.testing.farm/<request-id>/<dir>/?archive=tar.gz'
+----
+
+== Options considered
+
+Stock nginx cannot archive a directory. No RHEL 10 or EPEL 10 package adds it:
+
+[cols="2,1,4"]
+|===
+| Mechanism | Packaged | Notes
+
+| `autoindex`, `autoindex_format json`
+| yes
+| One directory at a time, nothing recursive.
+
+| `mod_zip`
+| no
+| Streams a ZIP from a file manifest. We would build it as a dynamic module
+  against the RHEL nginx on every nginx update.
+
+| `njs`
+| no
+| Only from nginx.org, built against their nginx. Cannot stream large files.
+
+| `nginx-mod-http-perl`
+| RHEL AppStream
+| Blocks the nginx worker while it runs.
+
+| `fcgiwrap` and a script running `tar`
+| EPEL 10
+| Small, packaged, streams. **Chosen.**
+|===
+
+== Design
+
+nginx::
+A `map` over `$args` sorts each request into `tar.gz`, `unsupported` or no
+archive. `$arg_archive` reads the same for a bare `?archive` and for no
+argument, so it cannot reject the bare form. At server level, before the
+trailing-slash redirect and the legacy lookup, a request path with `tar.gz`
+goes to the internal `/_archive/` location and one with `unsupported` goes to
+`/_archive_unsupported`, which answers the 400. `/_archive/` passes `fcgiwrap`
+a fixed script, the request ID and the path inside the request, and nothing
+else.
+
+`fcgiwrap`::
+Runs as its own unprivileged user under a hardened systemd service, behind a
+socket only nginx can reach.
+
+Script (`/usr/local/libexec/artifacts-archive`)::
+Checks the request ID and path again, looks the request up in S3 Files and
+then on the legacy NetApp, resolves the target with `realpath`, requires it
+inside the request directory, and streams `tar | gzip -1` to stdout.
+
+=== nginx
+
+`/etc/nginx/conf.d/artifacts.conf`, at `http` level:
+
+[source,nginx]
+----
+# `?archive=tar.gz` asks for a directory archive. Any other `archive` argument,
+# bare, empty or another format, is refused. `$arg_archive` cannot tell a bare
+# `?archive` from none, so look at the arguments.
+map $args $artifacts_archive {
+    "~(^|&)archive=tar\.gz(&|$)"  tar.gz;
+    "~(^|&)archive(=|&|$)"        unsupported;
+    default                       "";
+}
+
+# Directory archives: per client, and in total.
+map "" $artifacts_archive_all {
+    default all;
+}
+limit_conn_zone $binary_remote_addr zone=artifacts_archive_client:1m;
+limit_conn_zone $artifacts_archive_all zone=artifacts_archive_total:64k;
+----
+
+`/etc/nginx/artifacts.d/server.conf`, after the `/testing-farm/` rewrite and
+before the trailing-slash redirect for a bare request ID:
+
+[source,nginx]
+----
+# `?archive=tar.gz` on a request, or any directory in it, streams it as a
+# tarball instead of its index, with or without the trailing slash. Any other
+# `archive` argument gets a 400. Hand both to their internal locations before
+# the trailing-slash redirect and the legacy lookup below, the archive script
+# finds either store itself.
+if ($artifacts_archive = tar.gz) {
+    rewrite "^/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(/.*)?$" /_archive$uri last;
+}
+if ($artifacts_archive = unsupported) {
+    rewrite "^/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(/.*)?$" /_archive_unsupported last;
+}
+----
+
+The same file, after the `citool-debug` location, so that one still matches
+first:
+
+[source,nginx]
+----
+location = /_archive_unsupported {
+    internal;
+    default_type text/plain;
+    return 400 "Unsupported archive argument, use ?archive=tar.gz.\n";
+}
+
+# Directory archives, reachable only through the `?archive=tar.gz` rewrite
+# above. A regex location, so the `citool-debug` one above still applies first.
+# fcgiwrap runs one fixed script and gets only the request ID and the path,
+# never the request headers or body.
+location ~ "^/_archive/(?<archive_request_id>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/(?<archive_path>.*))?$" {
+    internal;
+
+    limit_except GET {
+        deny all;
+    }
+
+    # As many archives at once as fcgiwrap has workers, and few per client.
+    limit_conn artifacts_archive_client 2;
+    limit_conn artifacts_archive_total 8;
+    limit_conn_status 429;
+
+    fastcgi_pass unix:/run/artifacts-archive/fcgiwrap.sock;
+    fastcgi_pass_request_headers off;
+    fastcgi_pass_request_body off;
+    fastcgi_param SCRIPT_FILENAME /usr/local/libexec/artifacts-archive;
+    fastcgi_param REQUEST_METHOD $request_method;
+    fastcgi_param ARCHIVE_REQUEST_ID $archive_request_id;
+    fastcgi_param ARCHIVE_PATH $archive_path;
+
+    # Stream to the client at its pace. With buffering, nginx would read the
+    # tarball as fast as tar writes it and spool up to 1 GB per download to disk.
+    fastcgi_buffering off;
+    fastcgi_read_timeout 300s;
+}
+----
+
+=== Script
+
+[source,bash]
+----
+#!/bin/bash
+# Stream one directory of a Testing Farm request as a gzipped tarball. fcgiwrap
+# runs it for `?archive=tar.gz`. nginx passes only the request ID and the path
+# inside the request, both taken from the normalized URI, and checks their
+# shape. This script checks them again and never leaves the request directory.
+set -euo pipefail
+
+export PATH=/usr/bin
+export LC_ALL=C
+
+# Same order as nginx: S3 Files first, the legacy NetApp for older requests.
+readonly STORES=(/var/mnt/artifacts/testing-farm /var/mnt/legacy/testing-farm)
+readonly REQUEST_ID_PATTERN='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+
+# Answer with an error before any archive data went out. The message is fixed,
+# never built from the input.
+fail() {
+    printf 'Status: %s\r\nContent-Type: text/plain\r\n\r\n%s\n' "$1" "$2"
+    exit 0
+}
+
+request_id=${ARCHIVE_REQUEST_ID-}
+path=${ARCHIVE_PATH-}
+
+[[ $request_id =~ $REQUEST_ID_PATTERN ]] || fail 400 "Invalid request ID."
+
+# A relative path of a directory in the request, with or without the trailing
+# `/`, or empty for the whole request. Every component must be a plain name:
+# no `.`, `..`, empty components or control characters. nginx already resolves
+# `..`, this repeats it.
+path=${path%/}
+if [[ -n $path ]]; then
+    [[ $path != /* ]] || fail 400 "Invalid path."
+    [[ $path != *[[:cntrl:]]* ]] || fail 400 "Invalid path."
+    IFS=/ read -ra components <<< "$path"
+    for component in "${components[@]}"; do
+        case $component in
+            ''|.|..) fail 400 "Invalid path." ;;
+        esac
+    done
+fi
+
+# nginx hides `citool-debug` everywhere, so does the archive.
+[[ $path != *citool-debug* ]] || fail 404 "Not found."
+
+request_dir=
+for store in "${STORES[@]}"; do
+    if [[ -d $store/$request_id ]]; then
+        request_dir=$store/$request_id
+        break
+    fi
+done
+[[ -n $request_dir ]] || fail 404 "Not found."
+
+# Resolve symlinks on both sides, then require the target inside the request.
+# A symlinked directory pointing elsewhere is refused, not followed.
+root=$(realpath -e -- "$request_dir") || fail 404 "Not found."
+target=$(realpath -e -- "$request_dir/$path") || fail 404 "Not found."
+[[ $target == "$root" || $target == "$root"/* ]] || fail 404 "Not found."
+[[ -d $target ]] || fail 400 "Not a directory, only directories can be archived."
+[[ -r $target && -x $target ]] || fail 403 "Forbidden."
+
+# `<request-id>[_<path>].tar.gz`, restricted to safe characters so it cannot
+# break the header.
+name=$request_id
+if [[ -n $path ]]; then
+    suffix=${path//\//_}
+    suffix=${suffix//[^A-Za-z0-9._-]/}
+    [[ -z $suffix ]] || name+=_$suffix
+fi
+
+printf 'Content-Type: application/gzip\r\n'
+printf 'Content-Disposition: attachment; filename="%s.tar.gz"\r\n' "$name"
+printf 'Cache-Control: no-store\r\n'
+printf '\r\n'
+
+# The only member is `.`, so no file name ever reaches tar as an argument.
+# Symlinks are stored as links, never followed, and tar stays on the file system
+# of the request. Fast gzip keeps the CPU cost per download low. If the client
+# goes away, the pipe breaks and both processes die with SIGPIPE.
+tar --create --file=- \
+    --directory="$target" \
+    --one-file-system \
+    --no-xattrs --no-acls --no-selinux \
+    --exclude='*citool-debug*' \
+    -- . \
+    | gzip -1
+----
+
+== Prototype results
+
+A CentOS Stream 10 container with EPEL `fcgiwrap` 1.1.0 and nginx 1.26.3 ran
+the production nginx config from `images/artifacts` with the changes above, plus
+a fixture tree: a normal request, a legacy NetApp request, a 1 GB incompressible
+request and a request full of hostile content.
+
+Downloads::
+* The whole request, directories 1 and 8 levels deep, legacy NetApp requests
+  and `/testing-farm/<request-id>` links work, each with and without the
+  trailing slash.
+* Names with spaces, `%`, `?` and Unicode work.
+* `index.html`, listings and files behave as before without the argument.
+
+Streaming::
+The first byte of a 1 GB request arrived after 17 ms.
+
+Slow client at 1 MB/s::
+`tar` had read 18 MB when the client had 8 MB; the kernel socket and pipe
+buffers hold the difference. nginx wrote no temp files and its workers stayed
+at about 8 MB RSS. With the default `fastcgi_buffering on`, `tar` had read
+337 MB against the same 8 MB, and nginx spooled the difference to disk, so
+`fastcgi_buffering off` is required.
+
+Client disconnect, HEAD and timeouts::
+No `tar` or `gzip` processes stay behind.
+
+Concurrency::
+The third parallel download from one address gets 429.
+
+== Security assessment
+
+The archive must contain only data from the requested directory of the
+requested request. nginx and the script each check the input, so a bug on one
+side does not open a path out.
+
+[cols="3,2,4"]
+|===
+| Attack | Result | Why
+
+| `..`, `%2e%2e`, `..%2f`, `%252e`, `//`, `/./` in the path
+| 400, or a path still inside the request
+| nginx normalizes `$uri` and rejects paths above the root. The script refuses
+  `.`, `..` and empty components and requires `realpath` inside the request.
+
+| A symlinked directory pointing at `/etc` or at another request
+| 404
+| `realpath` resolves the link and the target falls outside the request.
+
+| Symlinks inside the archived directory
+| stored as links
+| `tar` stores the link and never reads its target.
+
+| `citool-debug` directories and files
+| 404, left out of archives
+| The existing nginx location matches first; the script refuses the path and
+  `tar --exclude` skips the files.
+
+| Calling `/_archive/` or `/_archive_unsupported` directly
+| 404
+| Both locations are `internal`.
+
+| CR, LF or NUL in the path
+| 404 or 400
+| The location regex does not match control characters and the script refuses
+  them. The download file name keeps only `[A-Za-z0-9._-]`.
+
+| File names such as `--checkpoint-action=exec=...` or `-rf`
+| archived as plain files
+| `.` is the only member passed to `tar`, so no file name reaches it as an
+  argument.
+
+| Hostile request headers (`Bash-Env: () { :;}; ...`, `LD_PRELOAD`)
+| absent from the script environment
+| `fastcgi_pass_request_headers off`; checked in `/proc/<pid>/environ` of `tar`.
+
+| POST and other methods
+| 403
+| `limit_except GET`.
+
+| Upper-case or malformed request IDs, `/`, `probe-lifecheck/`
+| 403 or 404
+| The rewrite only matches lower-case request IDs; the rest keeps today's
+  answers.
+|===
+
+Remaining risks:
+
+Load::
+Each download reads every file from S3 Files and keeps one core busy with
+gzip. `limit_conn` caps parallel downloads per client and in total, and the
+systemd unit caps CPU, memory, tasks and I/O priority.
+
+Archive content::
+An archive holds whatever the tests wrote, the same data `wget -r` fetches
+today. Absolute symlinks in it do no harm when unpacked; `tar` creates the link
+and nothing else.
+
+== Implementation
+
+. *Packages* (`images/artifacts/setup.sh`, `Containerfile`). Install `fcgiwrap`
+  from EPEL 10, through `epel-release` or a pinned `.repo` file next to
+  `config/efs-utils.repo`. Create the system user `artifacts-archive` with no
+  shell, read access to the mounts and no access to `/etc/pki/nginx`.
+. *Script*. Ship `config/artifacts-archive` as
+  `/usr/local/libexec/artifacts-archive`, mode 0755, owned by root.
+. *systemd units*. Ship `artifacts-archive.socket` and `artifacts-archive.service`
+  instead of the EPEL `fcgiwrap@` units, whose socket gives the nginx group no
+  access.
+** Socket: `/run/artifacts-archive/fcgiwrap.sock`, `SocketGroup=nginx`,
+   `SocketMode=0660`.
+** Service: `fcgiwrap -c 8` as `artifacts-archive`, bound to `artifacts.service`
+   like nginx.
+** Hardening: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
+   `PrivateTmp`, `PrivateNetwork=yes` (systemd passes the socket in),
+   `RestrictAddressFamilies=AF_UNIX`, empty `CapabilityBoundingSet`,
+   `SystemCallFilter=@system-service`, and `InaccessiblePaths=` for
+   `/etc/pki/nginx`, `/etc/ssh` and `/etc/sysconfig`.
+** Resources: `CPUQuota`, `MemoryMax`, `TasksMax`, `Nice=10`,
+   `IOSchedulingClass=idle`.
+. *nginx*. Add the snippets above to `config/nginx/artifacts.conf` and
+  `config/nginx/artifacts-server.conf`. Keep `limit_conn artifacts_archive_total`
+  equal to `fcgiwrap -c`.
+. *SELinux*. Label the script `httpd_sys_script_exec_t`, so it runs as
+  `httpd_sys_script_t`. On the VM image, check that nginx (`httpd_t`) can
+  connect to the socket and the script can read both NFS mounts, then look for
+  denials with `ausearch -m AVC`. Expect a small policy module or a
+  `semanage fcontext` rule.
+. *Legacy NetApp automount*. On the VM, check that `/var/mnt/legacy` still
+  mounts on first access from inside the service mount namespace.
+. *Tests*.
+** goss: the units are enabled, the socket has the right mode and group, the
+   script has the right mode.
+** `tests/artifacts` lifecheck: an archive of a known probe directory unpacks
+   with the expected content. Regression checks for traversal, a symlink out of
+   the request, `citool-debug`, direct `/_archive/` and an unsupported
+   `archive` argument.
+. *Docs*. Describe the archive in `images/artifacts/README.adoc` and in the
+  Testing Farm user documentation, then announce it to users.
+. *Rollout*. Build the image, deploy it to the VM with the lifecheck, then to
+  production. Watch CPU and S3 Files reads, and tune the limits.
+
+== Limitations
+
+* No `Content-Length` and no resume. A download cut short still ends with
+  HTTP 200; `gzip` reports the truncated file when you unpack it.
+* A request that has not run yet answers a plain 404 with `?archive=tar.gz`,
+  not the pending page.
+* `?archive=tar.gz` on a file answers 400 instead of the file.
+* The public ranch artifact server needs a separate change.
